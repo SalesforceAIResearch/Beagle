@@ -60,7 +60,42 @@ def test_golden_case_replays(path: Path) -> None:
         text = got.pop("text")
         want_text = (path.with_suffix(".txt")).read_text()
         assert text == want_text, f"{case['id']}: rendered prompt differs from the golden text"
-    assert harness.jsonable(got) == case["expected"]
+    got = harness.jsonable(got)
+    if case["seam"] == "run_iteration":
+        # The proposer calls first, by name: a moved call site reads as such, not as a dict diff.
+        assert got.pop("meta_agent_calls") == case["expected"]["meta_agent_calls"], (
+            f"{case['id']}: meta_agent.run calls differ from origin/main")
+        assert got == {k: v for k, v in case["expected"].items() if k != "meta_agent_calls"}
+    else:
+        assert got == case["expected"]
+
+
+def test_every_run_iteration_case_pins_the_proposer_calls() -> None:
+    """Each run_iteration fixture records MAIN's three proposer calls, in order, as passed."""
+    cases = [json.loads(p.read_text()) for p in _cases()]
+    runs = [c for c in cases if c["seam"] == "run_iteration"]
+    assert runs
+    for case in runs:
+        calls = case["expected"]["meta_agent_calls"]
+        assert [c["stage"] for c in calls] == ["analyze", "implement", "review"], case["id"]
+        assert [c["timeout"] for c in calls] == [11, 12, 13], case["id"]
+        assert [c["plan_mode"] for c in calls] == [True, False, False], case["id"]
+        for c in calls:
+            assert c["workspace"] == "/fx/wt" and c["model"] == "fx-model", case["id"]
+            assert c["effort"] == "fx-effort" and "command_prefix" not in c, case["id"]
+            assert c["log_path"].startswith("<tmp>/cursor/iter_"), case["id"]
+    assert not any("meta_agent_calls" in c["expected"] for c in cases
+                   if c["seam"] != "run_iteration")
+
+
+def test_meta_agent_call_record_normalises_paths(tmp_path: Path) -> None:
+    call = harness._meta_agent_call(
+        ("abc",), {"workspace": tmp_path / "wt", "log_path": tmp_path / "cursor" / "select.log",
+                   "model": "m", "plan_mode": True, "timeout_s": 5, "reasoning_effort": "high",
+                   "command_prefix": ["sudo", "x"], "sandbox": True}, tmp_path)
+    assert call == {"stage": "select", "workspace": "<tmp>/wt", "log_path": "<tmp>/cursor/select.log",
+                    "model": "m", "plan_mode": True, "effort": "high", "timeout": 5,
+                    "prompt_len": 3, "command_prefix": ["sudo", "x"], "other_kwargs": ["sandbox"]}
 
 
 def test_no_darwinx_env_leaks_out_of_a_case() -> None:

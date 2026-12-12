@@ -12,6 +12,38 @@
   ],
   "gate_calls": [],
   "guard_violations": [],
+  "meta_agent_calls": [
+   {
+    "effort": "fx-effort",
+    "log_path": "<tmp>/cursor/iter_1_analyze.log",
+    "model": "fx-model",
+    "plan_mode": true,
+    "prompt_len": 9,
+    "stage": "analyze",
+    "timeout": 11,
+    "workspace": "/fx/wt"
+   },
+   {
+    "effort": "fx-effort",
+    "log_path": "<tmp>/cursor/iter_1_implement.log",
+    "model": "fx-model",
+    "plan_mode": false,
+    "prompt_len": 9,
+    "stage": "implement",
+    "timeout": 12,
+    "workspace": "/fx/wt"
+   },
+   {
+    "effort": "fx-effort",
+    "log_path": "<tmp>/cursor/iter_1_review.log",
+    "model": "fx-model",
+    "plan_mode": false,
+    "prompt_len": 9,
+    "stage": "review",
+    "timeout": 13,
+    "workspace": "/fx/wt"
+   }
+  ],
   "mini_eval_calls": 1,
   "mini_eval_net_gain": -1,
   "mini_eval_tasks": [

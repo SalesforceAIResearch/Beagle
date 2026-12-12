@@ -13,6 +13,9 @@ Seams:
   archiving and the mini-eval job itself. The verdict code runs unstubbed.
   It also spies on ``_mixture_floor_allows`` (pass-through, :data:`_SPIED_RUN_ITERATION`) and,
   in reasoned-verdict cases, replaces the verdict's LLM call (:data:`_STUBBED_REASONED_VERDICT`).
+  The ``meta_agent.run`` stub records every proposer call (stage, workspace, model, effort,
+  timeout, prompt length, ...) under ``meta_agent_calls``, so the replay also pins the default
+  proposer call path.
 * ``mini_eval_screened``: ``_run_mini_eval_screened`` with ``_run_mini_eval`` recorded, for the
   escalation knob (``gate_escalate_k``); :data:`_STUBBED_MINI_EVAL_SCREENED`.
 * ``acquire_claims``: ``_acquire_claimed_tasks`` on a seeded sqlite DB, with
@@ -191,8 +194,8 @@ _UNDECLARED = {
     "config_path": Path("/fx/config.yaml"), "subset_tasks": [],
     "cursor_model": "fx-model", "claude_code_model": "fx-model", "claude_code_effort": None,
     "monet_code_model": "fx-model", "monet_code_effort": None,
-    "meta_model": "fx-model", "meta_effort": None,
-    "analyze_timeout_s": 1, "implement_timeout_s": 1, "review_timeout_s": 1,
+    "meta_model": "fx-model", "meta_effort": "fx-effort",
+    "analyze_timeout_s": 11, "implement_timeout_s": 12, "review_timeout_s": 13,
 }
 
 # Case-input keys that are not PipelineConfig field names.
@@ -270,6 +273,56 @@ def _pipeline(m: SimpleNamespace, inp: dict, tmp: Path) -> Any:
     return p
 
 
+# Keywords a MAIN proposer call site passes to ``meta_agent.run`` (pipeline.py analyze /
+# implement / review); any other keyword shows up by name in the record.
+_META_AGENT_KWARGS = ("prompt", "workspace", "log_path", "model", "plan_mode", "timeout_s",
+                      "reasoning_effort", "command_prefix")
+
+
+def _rel(path: Any, tmp: Path) -> Any:
+    """A path as the case sees it: ``<tmp>/...`` under the case's temp dir, else verbatim."""
+    if path is None:
+        return None
+    path = Path(path)
+    try:
+        return "<tmp>/" + path.relative_to(tmp).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _meta_agent_call(args: tuple, kw: dict, tmp: Path) -> dict:
+    """One ``meta_agent.run`` call as plain data: what the call site actually passed.
+
+    ``stage`` comes from the log file name (``iter_<i>_<stage>.log``, ``select.log``,
+    ``learnings.log``) since MAIN passes no stage argument. ``effort`` is the
+    ``reasoning_effort`` keyword; ``command_prefix`` and any unknown keyword appear only when
+    passed, so a call site that grows an argument shows up in the replay diff.
+    """
+    prompt = args[0] if args else kw.get("prompt")
+    log_path = kw.get("log_path")
+    stem = Path(log_path).stem if log_path is not None else ""
+    parts = stem.split("_", 2)
+    stage = parts[2] if len(parts) == 3 and parts[0] == "iter" else stem
+    call: dict[str, Any] = {
+        "stage": stage,
+        "workspace": _rel(kw.get("workspace"), tmp),
+        "log_path": _rel(log_path, tmp),
+        "model": kw.get("model"),
+        "plan_mode": kw.get("plan_mode"),
+        "effort": kw.get("reasoning_effort"),
+        "timeout": kw.get("timeout_s"),
+        "prompt_len": len(prompt) if isinstance(prompt, str) else None,
+    }
+    if len(args) > 1:
+        call["extra_positional"] = len(args) - 1
+    if "command_prefix" in kw:
+        call["command_prefix"] = jsonable(kw["command_prefix"])
+    extra = sorted(set(kw) - set(_META_AGENT_KWARGS))
+    if extra:
+        call["other_kwargs"] = extra
+    return call
+
+
 # ── seams ────────────────────────────────────────────────────────────────────
 
 def run_iteration(inp: dict, tmp: Path) -> dict:
@@ -277,7 +330,7 @@ def run_iteration(inp: dict, tmp: Path) -> dict:
     m = modules()
     pl = m.pl
     rec: dict[str, Any] = {"reset_to": 0, "mini_eval_calls": 0, "mini_eval_tasks": [],
-                           "gate_calls": []}
+                           "gate_calls": [], "meta_agent_calls": []}
     mini = inp["mini"]
     patch = Patcher()
     try:
@@ -291,7 +344,11 @@ def run_iteration(inp: dict, tmp: Path) -> dict:
                 rec["reset_to"] += 1
             patch.set(pl.worktree, "reset_to", _reset)
             plan = inp.get("plan_text", "## Plan\n\n" + "step " * 80)
-            patch.set(pl.meta_agent, "run", lambda *a, **k: SimpleNamespace(error=None, text=plan))
+
+            def _meta_run(*a, **k):
+                rec["meta_agent_calls"].append(_meta_agent_call(a, k, tmp))
+                return SimpleNamespace(error=None, text=plan)
+            patch.set(pl.meta_agent, "run", _meta_run)
             for name in ("_render_analyze_prompt", "_render_implement_prompt",
                          "_render_review_prompt"):
                 patch.set(p, name, lambda *a, **k: "fx prompt")
@@ -351,6 +408,7 @@ def run_iteration(inp: dict, tmp: Path) -> dict:
         "mini_eval_calls": rec["mini_eval_calls"],
         "mini_eval_tasks": rec["mini_eval_tasks"],
         "gate_calls": rec["gate_calls"],
+        "meta_agent_calls": rec["meta_agent_calls"],
     }
 
 
