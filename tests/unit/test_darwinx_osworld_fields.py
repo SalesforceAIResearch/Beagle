@@ -9,6 +9,7 @@ rejected at load time without it. Nothing in the pipeline reads these fields yet
 from __future__ import annotations
 
 import dataclasses
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -37,6 +38,7 @@ FIELDS: dict[str, tuple[object, dict]] = {
     "lineage_heldout_pending": (["074"], {}),
     "lineage_heldout_append": (["081"], {}),
     "lineage_root_commit": ("a" * 40, {}),
+    "lineage_results_root": (str(Path(__file__).parent), {}),     # must be an existing directory
     "baseline_from": (["/fx/job-a", "/fx/job-b"], {}),
     "lineage_history": (True, {}),
     "near_miss_repair": (True, {"lineage_history": True}),

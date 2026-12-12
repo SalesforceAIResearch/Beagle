@@ -10,6 +10,9 @@
   git, DB writes, archiving) plus the mini-eval job and the parent samples given per test.
 * :func:`finalize`: ``_finalize`` on a fixed avg@k panel, with the eval and the tree writes
   stubbed, returning what it would store.
+* lineage helpers (commit 3): :func:`git`, :func:`skill_repo`, :func:`commit` and
+  :func:`lineage_pipe` -- an evolvee git repo whose skills live under ``memory/`` and a bare
+  pipeline on it with the lineage fields given per test.
 """
 from __future__ import annotations
 
@@ -57,6 +60,10 @@ class FakeHooks(EvolveHooks):
         if marker.is_file():
             return json.loads(marker.read_text()).get("kind", "infra")
         return None
+
+    def base_task_id(self, task_id):
+        """``073__s4`` -> ``073`` (one score file per sample, named ``<task>__s<n>``)."""
+        return str(task_id).split("__s", 1)[0]
 
 
 def job(root: Path, scores: dict[str, list[float]]) -> Path:
@@ -295,3 +302,54 @@ def finalize(tmp_path: Path, monkeypatch, *, child: dict[str, float], parent: di
         "persisted": store["persisted"], "status": store["status"],
         "update_node_calls": list(store["update_node"]),
     }
+
+
+# ── lineage (SEEN/HELDOUT, lineage history, repair) ───────────────────────────
+
+def git(repo: Path, *args: str) -> str:
+    import os
+    import subprocess
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+               GIT_COMMITTER_EMAIL="t@t")
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True,
+                          text=True, env=env).stdout.strip()
+
+
+def skill_repo(tmp_path: Path, files: dict[str, str] | None = None, *, name: str = "monet") -> tuple[Path, str]:
+    """An evolvee repo with ``memory/chrome/SKILL.md`` plus ``files``, one commit; (repo, sha)."""
+    repo = Path(tmp_path) / name
+    (repo / "memory" / "chrome").mkdir(parents=True)
+    git(repo, "init", "-q")
+    (repo / "memory" / "chrome" / "SKILL.md").write_text("# chrome\n")
+    for rel, body in (files or {}).items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(body)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "parent")
+    return repo, git(repo, "rev-parse", "HEAD")
+
+
+def commit(repo: Path, rel: str = "memory/chrome/SKILL.md", body: str = "# chrome\n- step\n") -> str:
+    (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+    (repo / rel).write_text(body)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "proposer")
+    return git(repo, "rev-parse", "HEAD")
+
+
+def lineage_pipe(repo: Path | None, *, claimed=("072",), skill_root: str = "memory", **cfg_overrides):
+    """A bare pipeline on ``repo`` (PipelineConfig defaults, legacy gate) with FakeHooks, the
+    skill root ``memory`` and ``cfg_overrides`` (e.g. ``lineage_history=True``)."""
+    p = pipeline.SelfEvolvePipeline.__new__(pipeline.SelfEvolvePipeline)
+    p.log = LOG
+    p.conn = sqlite3.connect(":memory:")
+    p.cfg = cfg(**{"gate_basis": "legacy", **cfg_overrides})
+    p._hooks = FakeHooks()
+    p._skill_root = lambda: skill_root
+    p.worktree = SimpleNamespace(monet_dir=str(repo)) if repo is not None else None
+    p.child_node = SimpleNamespace(id="n1")
+    p.parent_node = SimpleNamespace(id="4092beac", commit_sha=None, parent_id=None)
+    p.pipeline_id = "p1"
+    p.claimed_tasks = list(claimed)
+    p._failing_pieces, p._skill_teacher_files, p._skill_teacher_tasks = [], [], []
+    return p

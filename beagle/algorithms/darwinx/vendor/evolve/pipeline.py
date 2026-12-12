@@ -1042,6 +1042,7 @@ class PipelineConfig:
     lineage_heldout_pending: list[str] | None = None
     lineage_heldout_append: list[str] | None = None
     lineage_root_commit: str | None = None
+    lineage_results_root: str | None = None       # None = scan this run's reports_root only
     baseline_from: Any = None                     # str | list[str] | None
     # Proposer evidence and lineage memory.
     lineage_history: bool = False
@@ -4233,6 +4234,16 @@ class SelfEvolvePipeline:
         input_logs = self._iteration_input_logs(i)
 
         # ─── Step 1: Analyze (read-only) ────────────────────────────
+        if self._lineage_files_on():
+            # Per-iteration lineage-file state (R25/R27); the SEEN queue spans the pipeline.
+            self._seen_tamper = False
+            self._seen_gaps = []
+        if self._heldout_check_on() and self._stop_for_heldout(i, outcome):
+            return outcome
+        if self.cfg.near_miss_repair and i == 1:
+            self._setup_repair_child()                               # R52: before analyze
+        if self.cfg.lineage_history:
+            self._compute_lineage_history(i)                          # R44: before analyze
         analyze_prompt = self._render_analyze_prompt(i, input_logs)
         self._save_prompt(i, "analyze", analyze_prompt)
         analyze = meta_agent.run(
@@ -4244,6 +4255,8 @@ class SelfEvolvePipeline:
             timeout_s=self.cfg.analyze_timeout_s,
             reasoning_effort=self.cfg.meta_effort,
         )
+        if self._lineage_files_on():
+            self._note_seen_prompt()
         if analyze.error:
             self._effort_append(
                 f"### Iteration {i}\n\n**analyze failed**: {analyze.error}\n"
@@ -4349,6 +4362,9 @@ class SelfEvolvePipeline:
         )
 
         # Did the agent commit anything?
+        if self._lineage_files_on():
+            if worktree.commits_since(self.worktree.monet_dir, pre_iter_sha):
+                self._write_seen(pre_iter_sha)                        # R25: commits SEEN/HELDOUT
         new_shas = worktree.commits_since(self.worktree.monet_dir, pre_iter_sha)
         outcome.committed_shas = new_shas
         if not new_shas:
@@ -4369,6 +4385,12 @@ class SelfEvolvePipeline:
         diff_text: str | None = None
         if self.cfg.guard_enabled:
             diff_text = worktree.diff_against(self.worktree.monet_dir, pre_iter_sha)
+            if self._lineage_files_on():
+                # R37(5): SEEN.json, HELDOUT.json and PROVENANCE sidecars are the pipeline's
+                # (task ids are their content); the diff scans and scope checks skip them.
+                from .lineage_files import drop_files
+                _lf = self._lineage_files()
+                diff_text = drop_files(diff_text, lambda path: not _lf.is_bookkeeping(path))
             test_outputs = self._read_test_outputs(input_logs)
             violations = generalization.scan_diff(
                 diff_text,
@@ -4401,6 +4423,11 @@ class SelfEvolvePipeline:
                     violations = violations + [f"anti-cheat: {c}" for c in cheat]
             except Exception:  # noqa: BLE001
                 pass
+            if self._lineage_files_on():
+                seen_reasons, seen_details = self._seen_lint()
+                violations = violations + seen_reasons
+                for line in seen_details:
+                    self.log.info("lineage files: %s", line)
             outcome.guard_violations = violations
             if violations:
                 self.guard_violated_ever = True
@@ -5524,6 +5551,10 @@ class SelfEvolvePipeline:
                     break
                 root = nxt
             root_sha = root.commit_sha if root else None
+            if self.cfg.lineage_root_commit:
+                # R55: the configured lineage root, like the lineage history, so a sub-run rooted
+                # at a kept node K still sees everything evolution added since the root.
+                root_sha = self._lineage_root_commit() or None
             if not root_sha or root_sha == self.parent_node.commit_sha:
                 return ""
 
@@ -5597,6 +5628,475 @@ class SelfEvolvePipeline:
             self.log.warning("prune dossier failed (ignored): %s", exc)
             return ""
 
+    # ── Lineage: SEEN/HELDOUT bookkeeping (R25, R27, R46), lineage history (R44, R49, R59, R68),
+    # near-miss repair (R52, R71) and the configured lineage root (R50, R55) ──────────────────
+    # Every method below is reached only when its PipelineConfig field is set:
+    # lineage_history, lineage_heldout_tasks / lineage_heldout_append, near_miss_repair,
+    # lineage_root_commit. With all of them unset, _run_iteration, _finalize and the prompt
+    # builders run MAIN's code and nothing here is called.
+
+    def _lineage_files_on(self) -> bool:
+        """SEEN.json / HELDOUT.json bookkeeping: on with the lineage history or a held-out set
+        to freeze or append to. Writes and commits files in the evolvee, so never by default."""
+        return bool(self.cfg.lineage_history or self.cfg.lineage_heldout_tasks
+                    or self.cfg.lineage_heldout_append)
+
+    def _heldout_check_on(self) -> bool:
+        """R27/R46 held-out preflight (reads HELDOUT.json at HEAD before the analyze stage)."""
+        return bool(self.cfg.lineage_heldout_tasks or self.cfg.lineage_heldout_append)
+
+    def _base_task(self, task) -> str:
+        """The task a sample or variant id belongs to (``hooks.base_task_id``; identity by default)."""
+        try:
+            return str(self.hooks.base_task_id(str(task)))
+        except Exception:  # noqa: BLE001 — a hook must never break the bookkeeping
+            return str(task)
+
+    def _skill_root(self) -> str:
+        """The evolvee directory that holds its skills and the lineage files: the first configured
+        skill-path marker that names a relative directory (``skill_path_markers``, e.g.
+        ``memory/``), else "" (the checkout root)."""
+        for marker in generalization._surface_paths("DARWINX_GATE_SKILL_PATH_MARKERS", ()):
+            if marker.endswith("/") and not marker.startswith("/") and marker.strip("/"):
+                return marker.strip("/")
+        return ""
+
+    def _skill_pathspec(self) -> str:
+        """git pathspec of the evolvee's skill files (the lineage-history and repair diffs)."""
+        root = self._skill_root()
+        return f"{root}/*/SKILL.md" if root else "*SKILL.md"
+
+    def _lineage_files(self):
+        from .lineage_files import LineageFiles
+        return LineageFiles(self._skill_root(), base_task=self._base_task)
+
+    def _results_root(self) -> Path:
+        """The root the lineage readers scan (``lineage_history.state_dbs``, ``*heldout*`` runs)
+        and under which ``lineage_<root12>/TASKS.json`` is written: ``lineage_results_root`` when
+        set (the shared results root holding every campaign's run dir), else this run's own
+        ``reports_root`` (nothing outside it is read or written)."""
+        if self.cfg.lineage_results_root:
+            return Path(self.cfg.lineage_results_root)
+        return Path(self.cfg.reports_root)
+
+    def _lineage_repos(self) -> list[str]:
+        """The evolvee worktree and its origin (rejected nodes' commits may live only there)."""
+        monet = str(self.worktree.monet_dir)
+        origin = subprocess.run(["git", "-C", monet, "remote", "get-url", "origin"],
+                                capture_output=True, text=True, check=False).stdout.strip()
+        return [monet, origin]
+
+    def _lineage_root_commit(self) -> str:
+        """The lineage root commit: ``lineage_root_commit`` when set (R50: a campaign rooted at a
+        kept node K of an older lineage still belongs to that lineage), else the commit at the
+        root of this campaign's tree."""
+        configured = str(self.cfg.lineage_root_commit or "").strip()
+        if configured:
+            return configured
+        root = self.parent_node
+        seen: set[str] = set()
+        while root is not None and getattr(root, "parent_id", None) and root.id not in seen:
+            seen.add(root.id)
+            parent = tree.get_node(self.conn, root.parent_id)
+            if parent is None:
+                break
+            root = parent
+        return str(getattr(root, "commit_sha", "") or "")
+
+    def _note_seen_prompt(self) -> None:
+        """Queue a SEEN entry for every included trace, teacher and self-contrast trace of this
+        analyze prompt, every repair trace and every lineage-history gate row. Kept for the whole
+        pipeline: a rejected iteration's prompt was still seen by the lineage that continues."""
+        lf = self._lineage_files()
+        pending = self.__dict__.get("_seen_pending")
+        if pending is None:
+            pending = []
+            self._seen_pending = pending
+        node = getattr(getattr(self, "child_node", None), "id", None)
+        pipeline_id = getattr(self, "pipeline_id", None)
+        pending.extend(lf.prompt_entries(
+            list(self.__dict__.get("_failing_pieces") or []),
+            list(self.__dict__.get("_skill_teacher_files") or []),
+            node=node, pipeline=pipeline_id,
+            self_contrast=list(self.__dict__.get("_self_contrast_pieces") or []),
+        ))
+        for piece in self.__dict__.get("_repair_pieces") or []:          # R52
+            row = lf.entry("repair_trace", node=node, pipeline=pipeline_id, trace_path=piece.get("traj"))
+            pending.append((self._base_task(piece["task"]), row))
+        # R44: gate rows of the lineage history name tasks the lineage already worked on.
+        # Held-out tables are numbers only and get no entry (an entry would make the held-out
+        # set "seen" and refuse its evaluation).
+        pending.extend(lf.prior_attempt_entries(
+            list(self.__dict__.get("_lineage_history_attempts") or []), node=node, pipeline=pipeline_id))
+
+    def _note_sandbox_exposure(self, sandbox: Path) -> None:
+        """Queue a SEEN entry for every task whose trace or instruction a stage sandbox holds."""
+        rows = self._lineage_files().sandbox_entries(
+            sandbox, claimed=list(self.claimed_tasks or []),
+            node=getattr(getattr(self, "child_node", None), "id", None),
+            pipeline=getattr(self, "pipeline_id", None),
+        )
+        for name in ("_seen_pending", "_sandbox_exposure"):
+            bucket = self.__dict__.get(name)
+            if bucket is None:
+                bucket = []
+                setattr(self, name, bucket)
+            bucket.extend(rows)
+
+    def _write_seen(self, base: str) -> None:
+        """SEEN.json = the parent's (at ``base``) + this pipeline's entries; HELDOUT.json frozen
+        from the config (first child), inherited, or appended once (R46). Committed together.
+
+        A proposer change to either file is recorded (``_seen_lint`` rejects the iteration) and
+        overwritten. The consistency check against the prompt runs on what was written."""
+        from .lineage_files import show_at
+        lf = self._lineage_files()
+        self._seen_tamper = False
+        self._seen_gaps = []
+        if self.worktree is None:
+            return
+        monet = Path(self.worktree.monet_dir)
+        rel, held_rel = lf.seen_rel, lf.heldout_rel
+        try:
+            for item in lf.files:
+                before = show_at(monet, base, item)
+                now = show_at(monet, "HEAD", item)
+                if now is not None and now != before:
+                    self._seen_tamper = True
+            if self.__dict__.get("_lineage_tamper"):
+                self._seen_tamper = True
+            inherited = lf.parse(show_at(monet, base, rel))
+            data = lf.merge(inherited, list(self.__dict__.get("_seen_pending") or []))
+            path = monet / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(lf.dumps(data), encoding="utf-8")
+            held_before = show_at(monet, base, held_rel)
+            held_path = monet / held_rel
+            append = list((self.__dict__.get("_heldout_plan") or {}).get("append") or [])
+            source = str(self.cfg.lineage_heldout_source or "config")
+            record = [{"tasks": sorted(append), "at": getattr(getattr(self, "child_node", None), "id", None),
+                       "source": source}] if append else []
+            if held_before is not None and not append:
+                held_path.write_text(held_before, encoding="utf-8")       # inherited unchanged
+            elif held_before is not None:                                 # R46: the one append
+                held = lf.parse_heldout(held_before)
+                held_path.write_text(lf.dumps_heldout(
+                    list(held["tasks"]) + append, frozen_at=held["frozen_at"], source=held["source"],
+                    appended=list(held.get("appended") or []) + record), encoding="utf-8")
+            elif self.cfg.lineage_heldout_tasks or append:
+                held_path.write_text(lf.dumps_heldout(
+                    list(self.cfg.lineage_heldout_tasks or []) + append,
+                    frozen_at=getattr(getattr(self, "parent_node", None), "id", None),
+                    source=source, appended=record,
+                ), encoding="utf-8")
+            elif held_path.exists():
+                held_path.unlink()
+            self._seen_gaps = lf.missing(
+                data, list(self.__dict__.get("_failing_pieces") or []),
+                list(self.__dict__.get("_skill_teacher_tasks") or []),
+                list(self.__dict__.get("_self_contrast_pieces") or []),
+            ) + lf.missing_exposure(data, list(self.__dict__.get("_sandbox_exposure") or []))
+            self._seen_gaps = list(dict.fromkeys(self._seen_gaps))
+            paths = [rel] + ([held_rel] if held_path.exists() or held_before is not None else [])
+            subprocess.run(["git", "-C", str(monet), "add", "-A", "--", *paths], capture_output=True, text=True, check=False)
+            quiet = subprocess.run(["git", "-C", str(monet), "diff", "--cached", "--quiet", "--", *paths],
+                                   capture_output=True, text=True, check=False)
+            if quiet.returncode != 0:
+                done = subprocess.run(
+                    ["git", "-C", str(monet), "commit", "-m",
+                     f"Record the tasks this node's prompts and sandboxes saw ({rel}).\n", "--", *paths],
+                    capture_output=True, text=True, check=False,
+                )
+                self.log.info("seen commit rc=%s (%d tasks)", done.returncode, len(data))
+                if done.returncode != 0:
+                    self._seen_gaps = ["commit_failed"]
+        except Exception as exc:  # noqa: BLE001 — fail closed in _seen_lint
+            self.log.error("SEEN.json not written: %s: %s", type(exc).__name__, exc)
+            self._seen_gaps = [f"write_failed:{type(exc).__name__}"]
+
+    def _seen_lint(self) -> tuple[list[str], list[str]]:
+        """(reasons, details): proposer edits of the lineage files, and prompt content with no
+        SEEN entry. Any reason rejects the iteration at Layer 2."""
+        rel = self._lineage_files().seen_rel
+        reasons: list[str] = []
+        details: list[str] = []
+        if self.__dict__.get("_seen_tamper"):
+            reasons.append(f"{rel}: edited by the proposer (the pipeline owns it)")
+            for path in sorted(self.__dict__.get("_lineage_tamper") or []):
+                details.append(f"{path}: written by the proposer during a stage")
+        gaps = list(self.__dict__.get("_seen_gaps") or [])
+        if gaps:
+            reasons.append(f"{rel}: {len(gaps)} prompt item(s) without a seen entry")
+            details.extend(f"{rel}: missing {gap}" for gap in gaps)
+        return reasons, details
+
+    def _lineage_seen(self) -> dict[str, list[str]]:
+        """R50-4: tasks any lineage node saw, rejected and stopped ones included (their SEEN
+        commits were reset, so the HEAD SEEN.json does not hold them)."""
+        try:
+            from . import lineage_history as lh
+            return lh.lineage_seen(self._results_root(), root_commit=self._lineage_root_commit(),
+                                   repos=self._lineage_repos(), files=self._lineage_files())
+        except Exception as exc:  # noqa: BLE001 — unknown is not unseen: refuse the append
+            self.log.error("lineage SEEN unreadable: %s", exc)
+            return {self._base_task(t): ["lineage SEEN unreadable"]
+                    for t in (self.cfg.lineage_heldout_append or [])}
+
+    def _heldout_pending(self) -> set[str]:
+        """R46: pending held-out tasks (config), hidden from the proposer like held-out."""
+        return {self._base_task(t) for t in (self.cfg.lineage_heldout_pending or [])}
+
+    def _lineage_heldout(self) -> list[str]:
+        """This node's held-out set: the inherited HELDOUT.json, else the config's."""
+        from .lineage_files import show_at
+        lf = self._lineage_files()
+        if self.__dict__.get("worktree") is not None:
+            try:
+                held = lf.parse_heldout(show_at(Path(self.worktree.monet_dir), "HEAD", lf.heldout_rel))
+            except Exception as exc:  # noqa: BLE001 — unreadable: exclude what the config says
+                self.log.error("HELDOUT.json unreadable: %s", exc)
+                held = None
+            if held is not None:
+                return list(held["tasks"])
+        return [self._base_task(t) for t in (self.cfg.lineage_heldout_tasks or [])]
+
+    def _proposer_excluded(self) -> set[str]:
+        """Tasks that may reach the proposer nowhere as teachers, self-contrast pairs or lineage
+        history rows: the lineage's held-out set, the pending held-out tasks (R46), the canaries
+        and ``teacher_exclude`` (R47). Canaries are evaluated, never shown."""
+        held = set(self._lineage_heldout())
+        canaries = {self._base_task(t) for t in (self.cfg.guard_canary_tasks or [])}
+        extra = {self._base_task(t) for t in (self.cfg.teacher_exclude or [])}
+        return held | self._heldout_pending() | canaries | extra
+
+    def _stop_for_heldout(self, i: int, outcome) -> bool:
+        """Refuse an iteration whose held-out set does not line up (R27, R46).
+
+        Accepted: no HELDOUT.json yet (the first child commit freezes the config's set, plus the
+        configured append); an inherited set equal to the config's (plus, once, the configured
+        append when none of it was seen by the lineage); an inherited set already equal to
+        config + append. Refused: anything else (heldout_conflict); an append that is not a
+        subset of pending; an append task already seen; a claimed or canary task that is
+        held-out or pending."""
+        from .lineage_files import show_at
+        lf = self._lineage_files()
+        base = self._base_task
+        self._heldout_plan = {"append": []}
+        wanted = {base(t) for t in (self.cfg.lineage_heldout_tasks or [])}
+        pending = self._heldout_pending()
+        append = {base(t) for t in (self.cfg.lineage_heldout_append or [])}
+
+        def refuse(reason: str, detail: str) -> bool:
+            self.log.error("%s: %s", reason, detail)
+            outcome.reason = f"{reason}: {detail}"
+            self._write_decision(i, f"reject {reason}")
+            self._persist_iteration_outcome(outcome, stage="analyze", outcome_name=reason)
+            return True
+
+        if append - pending:
+            return refuse("heldout_append_not_pending", " ".join(sorted(append - pending)))
+        if self.worktree is None:
+            return False
+        monet = Path(self.worktree.monet_dir)
+        held = lf.parse_heldout(show_at(monet, "HEAD", lf.heldout_rel))
+        inherited = set(held["tasks"]) if held else set()
+        roles = {base(t) for t in (self.claimed_tasks or [])} | \
+            {base(t) for t in (self.cfg.guard_canary_tasks or [])}
+        hidden = roles & (wanted | pending | inherited)
+        if hidden:
+            return refuse("heldout_claimed", " ".join(sorted(hidden)))
+        if not wanted and not append:
+            return False
+        if held is None or inherited == wanted:
+            todo = sorted(append - inherited)
+        elif append and inherited == wanted | append:
+            todo = []                                     # appended by an earlier node
+        else:
+            self.log.error("lineage_heldout_tasks %s (+ append %s) differ from the inherited %s %s",
+                           sorted(wanted), sorted(append), lf.heldout_rel, held["tasks"])
+            outcome.reason = "heldout_conflict"
+            self._write_decision(i, "reject heldout_conflict")
+            self._persist_iteration_outcome(outcome, stage="analyze", outcome_name="heldout_conflict")
+            return True
+        if todo:
+            seen_data = lf.load_at(monet, "HEAD") or {}
+            lineage = self._lineage_seen()                                   # R50-4
+            already = sorted(t for t in todo if lf.is_seen(seen_data, t) or t in lineage)
+            if already:
+                for t in already:
+                    self.log.error("heldout append: %s already seen: %s", t,
+                                   "; ".join(lineage.get(t, [f"{lf.seen_rel} at HEAD"])[:3]))
+                return refuse("heldout_append_seen", " ".join(already))
+        self._heldout_plan = {"append": todo}
+        return False
+
+    def _write_decision(self, i: int, line: str) -> None:
+        self._write_stage(f"iter_{i}_decision.txt", line)
+
+    def _known_task_ids(self) -> set[str]:
+        """Every task id this run names (claimed, canaries, subset, held-out, pending): what the
+        lineage history masks in quoted lint text (R59)."""
+        names = list(self.claimed_tasks or []) + list(self.cfg.guard_canary_tasks or []) + \
+            list(self.cfg.subset_tasks or []) + list(self.cfg.lineage_heldout_tasks or []) + \
+            list(self.cfg.lineage_heldout_pending or [])
+        return {str(t) for t in names} | {self._base_task(t) for t in names}
+
+    def _compute_lineage_history(self, i: int) -> None:
+        """R44: the lineage history block (every evaluated node, in every campaign under the
+        results root, whose parent commit is the lineage root commit or descends from it), led
+        by the R68 "Tasks of this run" block. Never stops the iteration."""
+        self._lineage_history_text, self._lineage_history_nodes = "", 0
+        self._lineage_history_attempts = []
+        if self.worktree is None or self._is_code_node():
+            return
+        try:
+            from . import lineage_history as lh
+            root_commit = self._lineage_root_commit()
+            canaries = {str(t) for t in (self.cfg.guard_canary_tasks or [])}
+            hidden = self._proposer_excluded() - canaries                 # held-out + pending
+            known = self._known_task_ids()
+            attempts = lh.collect(self._results_root(), root_commit=root_commit,
+                                  repos=self._lineage_repos(), sample_scores=self._job_scores,
+                                  skill_pathspec=self._skill_pathspec(),
+                                  exclude=[getattr(getattr(self, "child_node", None), "id", "")],
+                                  hide=hidden, mark=canaries,             # R68: canaries' numbers only
+                                  mask=lambda text: lh.mask_task_ids(text, known))
+            text, shown = lh.render(attempts, same_parent_commit=str(self.parent_node.commit_sha or ""))
+            task_rows = [(str(t), "active") for t in (self.claimed_tasks or []) if str(t) not in hidden]
+            task_rows += [(t, "canary") for t in sorted(canaries) if t not in hidden
+                          and t not in {r[0] for r in task_rows}]
+            tasks_text = lh.tasks_block(attempts, task_rows,
+                                        lambda t: self._parent_ksample_scores(t)[0])     # R68 item 5
+            if tasks_text:
+                text = tasks_text + ("\n\n" + text if text else "")
+        except Exception as exc:  # noqa: BLE001 — a missing history must not stop the iteration
+            self.log.warning("lineage history unavailable: %s", exc)
+            return
+        self._lineage_history_text, self._lineage_history_nodes = text, shown
+        self._lineage_history_attempts = lh.order(attempts, str(self.parent_node.commit_sha or ""))[:shown]
+        self.log.info("lineage history: %d node(s), %d chars (root %s)", shown, len(text), root_commit[:12])
+
+    def _repair_panel(self) -> list[str] | None:
+        """This run's active and canary tasks (None when the config names neither)."""
+        tasks = [str(t) for t in list(self.cfg.subset_tasks or []) + list(self.cfg.guard_canary_tasks or [])]
+        return tasks or None
+
+    def _repair_plan(self) -> dict | None:
+        """R52-2: the lineage-wide repair target on this base commit (``repair.find_target`` over
+        every campaign state.db), or None (the node starts fresh). Logged either way."""
+        if self.worktree is None or self._is_code_node():
+            return None
+        from . import repair as repair_mod
+        from .gate_units import claim_tolerance
+        mode = self._gate_tolerance()
+        try:
+            target, why = repair_mod.find_target(
+                self._results_root(), base_commit=str(self.parent_node.commit_sha or ""),
+                parent_scores_of=lambda t: self._parent_ksample_scores(t)[0],
+                tol_of=lambda parent: claim_tolerance(parent, mode), margin=_regression_margin(),
+                sample_scores=self._job_scores,
+                exclude=[getattr(self.child_node, "id", "")],
+                panel=self._repair_panel())        # R52-2 addendum
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("repair plan unreadable: %s", exc)
+            return None
+        self.log.info("repair: %s", why if target else f"none ({why})")
+        if target is None:
+            return None
+        monet = str(self.worktree.monet_dir)
+        tried = target["tried"]
+
+        def have() -> bool:
+            return subprocess.run(["git", "-C", monet, "cat-file", "-e", f"{tried}^{{commit}}"],
+                                  capture_output=True, check=False).returncode == 0
+
+        if not have():   # another campaign's worktree: the commit is in the local origin
+            subprocess.run(["git", "-C", monet, "fetch", "-q", "origin", tried], capture_output=True, check=False)
+        if not have():
+            self.log.warning("repair child of %s: commit %s not found; fresh child",
+                             target["node"][:8], tried[:12])
+            return None
+        return target
+
+    def _setup_repair_child(self) -> None:
+        """R52: start from the near-miss node's skill files (uncommitted, so the whole diff vs the
+        base is scanned and gated against the BASE), mark the child, build the prompt block."""
+        self._repair_text, self._repair_plan_data = "", None
+        plan = self._repair_plan()
+        if plan is None:
+            return
+        monet = str(self.worktree.monet_dir)
+        base = str(self.parent_node.commit_sha or "HEAD")
+
+        def git(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(["git", "-C", monet, *args], capture_output=True, text=True, check=False)
+
+        changed = git("diff", "--name-status", base, plan["tried"], "--", self._skill_pathspec()).stdout
+        for line in changed.splitlines():
+            status, _, path = line.partition("\t")
+            if status.startswith("D"):
+                git("rm", "-q", "--", path)
+            elif path:
+                git("checkout", plan["tried"], "--", path)
+        from .repair import ensure_notes_column
+        try:
+            ensure_notes_column(self.conn)
+            row = self.conn.execute("SELECT notes FROM nodes WHERE id = ?", (self.child_node.id,)).fetchone()
+            notes = json.loads((row[0] if row else None) or "{}")
+        except Exception:  # noqa: BLE001
+            notes = {}
+        notes["repair_of"] = plan["node"]
+        tree.update_node(self.conn, self.child_node.id, notes=json.dumps(notes))
+        self._repair_plan_data = plan
+        self._repair_text = self._repair_block(plan)
+        self.log.info("repair child of %s for %s", plan["node"][:8], " ".join(plan["tasks"]))
+
+    def _repair_block(self, plan: dict) -> str:
+        """The rejected node's gate (or subset-final) table and skill diff, and the instruction."""
+        from . import lineage_history as lh
+        tasks = list(plan["tasks"])
+        diff = lh._skill_diff([str(self.worktree.monet_dir)], str(self.parent_node.commit_sha or ""),
+                              plan["tried"], self._skill_pathspec())
+        final = plan.get("source") == "final reject"                     # R71
+        parts = [
+            f"### Repair child of {plan['node'][:8]}",
+            f"The previous node on this base ({plan['node'][:8]}) raised a claimed task but was rejected "
+            + ("by its subset final eval (after the gate kept it) " if final else "")
+            + f"because {' and '.join(tasks)} dropped. Its skill changes are already in your working "
+            f"tree (diff below). Make the minimal change that restores {' and '.join(tasks)} without "
+            "losing the active gains. The gate is unchanged and compares against the base.",
+            ("Subset final of that node" if final else "Gate of that node")
+            + " (mean (passes/samples found)):\n" + lh._table(plan["gate"], roles=True),
+        ]
+        if diff:
+            parts.append("Its skill diff vs the base:\n```diff\n" + diff.rstrip() + "\n```")
+        self._repair_pieces = []
+        return "\n\n".join(parts)
+
+    def _with_lineage_blocks(self, ctx: dict[str, Any]) -> dict[str, Any]:
+        """Prompt-template slots ``lineage_history_block`` / ``repair_block`` when their switch is
+        on; ``ctx`` unchanged otherwise."""
+        if self.cfg.lineage_history:
+            ctx["lineage_history_block"] = self.__dict__.get("_lineage_history_text") or ""
+        if self.cfg.near_miss_repair:
+            ctx["repair_block"] = self.__dict__.get("_repair_text") or ""
+        return ctx
+
+    def _append_lineage_blocks(self, i: int, prompt: str) -> str:
+        """The analyze prompt plus the repair and lineage-history blocks a template did not
+        already place through its ``{{ repair_block }}`` / ``{{ lineage_history_block }}`` slot."""
+        blocks = []
+        if self.cfg.near_miss_repair:
+            blocks.append(self.__dict__.get("_repair_text") or "")
+        if self.cfg.lineage_history:
+            history = self.__dict__.get("_lineage_history_text") or ""
+            self._save_prompt(i, "prior_attempts", history or "(none)")
+            blocks.append(history)
+        for block in blocks:
+            if block and block not in prompt:
+                prompt = prompt.rstrip("\n") + "\n\n" + block + "\n"
+        return prompt
+
     def _render_analyze_prompt(self, i: int, input_logs: Path) -> str:
         assert self.worktree and self.parent_node
         task_trial_groups = self._task_trial_groups_for(self.claimed_tasks, input_logs)
@@ -5641,6 +6141,8 @@ class SelfEvolvePipeline:
             template = "prune_analyze.md"
         else:
             template = "analyze.md"
+        if self._prompt_extras_on():
+            return self._render_analyze_with_extras(i, template, trials, task_trial_groups)
         _analyze_prompt = cursor_agent.render_prompt(
             self._template_path(template),
             self._prompt_context(
@@ -5650,6 +6152,36 @@ class SelfEvolvePipeline:
                 task_trial_groups=task_trial_groups,
             ),
         )
+        # Dual supervision INTO THE PROPOSER PROMPT (teacher SFT + self-contrast RL).
+        # These were previously only reaching the GATE via analyze_digest_block; the
+        # proposer never saw them. Append here so the proposer can actually use them.
+        return _analyze_prompt + self._dual_supervision_block()
+
+    def _prompt_extras_on(self) -> bool:
+        """Whether the analyze / implement prompts take anything beyond MAIN's render (each term
+        is a field or a benchmark hook that adds prompt text). With none of them on, the
+        renderers run MAIN's code unchanged."""
+        return bool(
+            self.cfg.lineage_history or self.cfg.near_miss_repair
+        )
+
+    def _render_analyze_with_extras(self, i: int, template: str, trials: list,
+                                    task_trial_groups: list) -> str:
+        """``_render_analyze_prompt`` when :meth:`_prompt_extras_on`."""
+        ctx = self._prompt_context(
+            i,
+            parent_commit=self.parent_node.commit_sha,
+            trials=trials,
+            task_trial_groups=task_trial_groups,
+        )
+        if self.cfg.lineage_history or self.cfg.near_miss_repair:
+            ctx = self._with_lineage_blocks(ctx)
+        _analyze_prompt = cursor_agent.render_prompt(
+            self._template_path(template),
+            ctx,
+        )
+        if self.cfg.lineage_history or self.cfg.near_miss_repair:
+            _analyze_prompt = self._append_lineage_blocks(i, _analyze_prompt)
         # Dual supervision INTO THE PROPOSER PROMPT (teacher SFT + self-contrast RL).
         # These were previously only reaching the GATE via analyze_digest_block; the
         # proposer never saw them. Append here so the proposer can actually use them.
@@ -5682,6 +6214,14 @@ class SelfEvolvePipeline:
         )
         ctx = self._prompt_context(i, parent_commit=self.parent_node.commit_sha)
         ctx.update({"plan_path": str(plan_path), "plan_text": plan_text})
+        if self._prompt_extras_on():
+            return self._render_implement_with_extras(template, ctx)
+        return cursor_agent.render_prompt(self._template_path(template), ctx)
+
+    def _render_implement_with_extras(self, template: str, ctx: dict) -> str:
+        """``_render_implement_prompt`` when :meth:`_prompt_extras_on`."""
+        if self.cfg.lineage_history or self.cfg.near_miss_repair:
+            ctx = self._with_lineage_blocks(ctx)
         return cursor_agent.render_prompt(self._template_path(template), ctx)
 
     def _render_review_prompt(self, i: int, pre_iter_sha: str) -> str:

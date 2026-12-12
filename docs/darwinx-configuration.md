@@ -330,6 +330,7 @@ require `gate_basis: task_mean`; `escalate_claimed` requires
 | `lineage_heldout_pending` | list[str] \| None | None | none | per campaign |
 | `lineage_heldout_append` | list[str] \| None | None | none | per campaign |
 | `lineage_root_commit` | str \| None | None | the lineage starts at the campaign's own root | per campaign |
+| `lineage_results_root` | str \| None | None | the lineage readers (`lineage_history`, `near_miss_repair`, held-out runs) scan only this run's `reports_root` (`self_evolve/*/state.db`, `*heldout*`), and `lineage_<root12>/TASKS.json` is written under it; set, it must be an existing directory: the shared results root whose run dirs (`<root>/*/self_evolve/*/state.db`, `<root>/*heldout*`) are scanned and under which `lineage_<root12>/TASKS.json` is written | the results root holding the campaigns' run dirs |
 | `baseline_from` | str \| list[str] \| None | None | the root is scored by a baseline eval | per campaign |
 | `lineage_history` | bool | false | the proposer sees no history of earlier nodes on the lineage | true |
 | `near_miss_repair` | bool | false | a child always starts from its parent | true |

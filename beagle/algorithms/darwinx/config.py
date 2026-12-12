@@ -30,6 +30,7 @@ field name is the agent-agnostic config surface (no ``DARWINX_GATE_``/``DARWINX_
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Literal
 
 from pydantic import ConfigDict, model_validator
@@ -383,6 +384,8 @@ class DarwinXConfig(AlgorithmConfig):
     lineage_heldout_pending: list[str] | None = None
     lineage_heldout_append: list[str] | None = None
     lineage_root_commit: str | None = None
+    #: The shared results root the lineage readers scan (None = this run's reports_root only).
+    lineage_results_root: str | None = None
     baseline_from: str | list[str] | None = None
     #: Proposer evidence and lineage memory.
     lineage_history: bool | None = None
@@ -608,6 +611,9 @@ class DarwinXConfig(AlgorithmConfig):
         if self.near_miss_repair and not self.lineage_history:
             raise ValueError("near_miss_repair requires lineage_history: the repair target is "
                              "picked from the lineage's rejected siblings")
+        if self.lineage_results_root is not None and not Path(self.lineage_results_root).is_dir():
+            raise ValueError("lineage_results_root must be an existing directory (the shared "
+                             f"results root holding every campaign's run dir): {self.lineage_results_root}")
         return self
 
     @model_validator(mode="after")
