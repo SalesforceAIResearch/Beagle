@@ -193,6 +193,51 @@ def gate_cases() -> list[dict]:
     return c
 
 
+FIN_PANEL = ["X", "Y", "C1", "C2"]
+
+
+def fin(cid: str, *, parent_rewards: dict, parent_score: float, final: dict,
+        mini: list[dict] | None = None, **extra) -> dict:
+    """A finalize case: claimed X, Y; canaries C1, C2; the plain ``_run_full`` final eval."""
+    inputs = {
+        "pipeline_kind": "evolve", "pipeline_id": "fx-pid", "adaptive_subset_enabled": False,
+        "claimed_tasks": ["X", "Y"], "subset_tasks": list(FIN_PANEL),
+        "parent": {"id": "fx-parent", "commit_sha": "a" * 40, "score": parent_score,
+                   "solved_tasks": [t for t, r in parent_rewards.items() if r >= 1.0],
+                   "failed_tasks": [t for t, r in parent_rewards.items() if r < 1.0]},
+        "parent_eval": {"task_rewards": parent_rewards, "score": parent_score},
+        "final": final, "mini_claimed_rewards": mini if mini is not None else [{}],
+    }
+    inputs.update(extra)
+    return {"id": cid, "seam": "finalize", "inputs": inputs}
+
+
+def finalize_cases() -> list[dict]:
+    base_parent = {"X": 0.0, "Y": 0.0, "C1": 1.0, "C2": 1.0}
+    return [
+        fin("finalize_keep_score_above_parent", parent_rewards=base_parent, parent_score=0.5,
+            final={"X": 1.0, "Y": 0.0, "C1": 1.0, "C2": 1.0}, mini=[{"X": 1.0, "Y": 0.0}]),
+        fin("finalize_reject_score_tie", parent_rewards={"X": 0.0, "Y": 1.0, "C1": 1.0, "C2": 1.0},
+            parent_score=0.75, final={"X": 1.0, "Y": 0.0, "C1": 1.0, "C2": 1.0},
+            mini=[{"X": 1.0, "Y": 0.0}]),
+        # R9(a): X measured 0.0 by the final eval, 1.0 in the mini-eval.
+        fin("finalize_measured_claimed_vs_mini_win", parent_rewards=base_parent, parent_score=0.5,
+            final={"X": 0.0, "Y": 1.0, "C1": 1.0, "C2": 1.0}, mini=[{"X": 1.0, "Y": 1.0}]),
+        # X is not in the final panel; its mini-eval win is surfaced.
+        fin("finalize_unmeasured_claimed_win_surfaces", parent_rewards=base_parent, parent_score=0.5,
+            final={"Y": 0.0, "C1": 1.0, "C2": 1.0}, mini=[{"X": 1.0, "Y": 0.0}],
+            subset_tasks=["Y", "C1", "C2"]),
+        fin("finalize_phantom_no_change", parent_rewards=base_parent, parent_score=0.5,
+            final={"X": 0.0, "Y": 0.0, "C1": 1.0, "C2": 1.0}, mini=[{"X": 0.0, "Y": 0.0}]),
+        fin("finalize_canary_drop_score_up", parent_rewards=base_parent, parent_score=0.5,
+            final={"X": 1.0, "Y": 1.0, "C1": 0.0, "C2": 1.0}, mini=[{"X": 1.0, "Y": 1.0}]),
+        fin("finalize_confirm_before_parent_on", parent_rewards=base_parent, parent_score=0.5,
+            final={"X": 1.0, "Y": 0.0, "C1": 1.0, "C2": 1.0}, mini=[{"X": 1.0, "Y": 0.0}],
+            config={"defer_node_full_eval": True, "fixed_eval_panel": True,
+                    "confirm_before_parent": True}),
+    ]
+
+
 def prompt_cases() -> list[dict]:
     base = {"claimed_tasks": CLAIMED, "parent": PARENT, "iteration": 1, "max_loop_iters": 3,
             "input_logs": "/fx/job-missing", "plan_text": "## Plan\n\n1. fx step\n"}
@@ -216,7 +261,7 @@ def main() -> int:
     (out / "gate").mkdir(parents=True)
     (out / "prompts").mkdir(parents=True)
     ids: list[str] = []
-    for case in gate_cases():
+    for case in gate_cases() + finalize_cases():
         exp = harness.jsonable(harness.run_case(case))
         (out / "gate" / f"{case['id']}.json").write_text(
             json.dumps({**case, "expected": exp}, indent=1, sort_keys=True) + "\n")

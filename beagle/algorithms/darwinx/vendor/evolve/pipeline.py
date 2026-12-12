@@ -25,6 +25,7 @@ import subprocess
 import sys
 import threading
 import time
+import dataclasses
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -534,6 +535,15 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _pass_rate_is_one_or_two_thirds(rate: float) -> bool:
+    """True when a k-sample pass rate is exactly 1/3 or 2/3."""
+    try:
+        r = float(rate)
+    except (TypeError, ValueError):
+        return False
+    return abs(r - (1.0 / 3.0)) < 1e-6 or abs(r - (2.0 / 3.0)) < 1e-6
+
+
 def _fractional_gate_on() -> bool:
     """Score the gate on FRACTIONAL avg@k pass-rates instead of a binary
     majority vote (DARWINX_GATE_FRACTIONAL_GATE=1). The binary ``rate>=0.5 -> 1.0``
@@ -572,6 +582,133 @@ def _confirm_before_parent() -> bool:
 def _confirm_k_samples() -> int:
     """k for the confirm-before-parent / deferred-node avg@k eval. Default 3."""
     return max(1, _env_int("DARWINX_GATE_CONFIRM_K_SAMPLES", 3))
+
+
+# ── gate_basis: task_mean helpers (R29, R18, R33) ─────────────────────────────
+# Read only on the task_mean path; the legacy gate never calls them.
+
+def _resolve_evolve_hooks(config_path: Any):
+    """The benchmark's EvolveHooks, from the campaign YAML's ``benchmark.name``, as
+    ``(hooks, reason)``.
+
+    ``_launch._benchmark_block`` writes that key and ``codingbench_eval`` reads the same
+    one. When the benchmark cannot be resolved (no file, no key, unknown benchmark, a plugin
+    that raises) the hooks are the default ``EvolveHooks()``, whose every method is a no-op,
+    and ``reason`` says why; the caller warns (or, under ``gate_basis: task_mean``, which
+    needs ``sample_scores``, raises). A benchmark that resolves to the default hooks is
+    resolved: ``reason`` is None.
+    """
+    from beagle.benchmarks.base import EvolveHooks
+    try:
+        import yaml
+        raw = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
+    except Exception as exc:  # noqa: BLE001 — unreadable config -> no-op hooks + reason
+        return EvolveHooks(), f"cannot read campaign config {config_path}: {exc}"
+    bench = raw.get("benchmark") if isinstance(raw, dict) else None
+    name = bench.get("name") if isinstance(bench, dict) else None
+    if not (isinstance(name, str) and name.strip()):
+        return EvolveHooks(), f"campaign config {config_path} has no benchmark.name"
+    name = name.strip()
+    try:
+        from beagle.benchmarks import get as _get_benchmark
+        benchmark = _get_benchmark(name)
+    except Exception as exc:  # noqa: BLE001 — unknown benchmark -> no-op hooks + reason
+        return EvolveHooks(), f"benchmark {name!r} cannot be resolved: {exc}"
+    try:
+        hooks = benchmark.evolve_hooks()
+    except Exception as exc:  # noqa: BLE001 — a plugin that raises -> no-op hooks + reason
+        return EvolveHooks(), f"benchmark {name!r} evolve_hooks() raised: {exc!r}"
+    if not isinstance(hooks, EvolveHooks):
+        return EvolveHooks(), (f"benchmark {name!r} evolve_hooks() returned "
+                               f"{type(hooks).__name__}, not EvolveHooks")
+    return hooks, None
+
+
+def _fullset_eval_configured() -> bool:
+    """R33: does this campaign run a per-node full-set eval? Only when the benchmark names a
+    full-set scoring list (``benchmark.options.fullset_tasks`` -> DARWINX_EVAL_FULLSET_TASKS,
+    set by the launcher). Without one the claimed keep rule is the claimed_verdict rule."""
+    return bool(os.environ.get("DARWINX_EVAL_FULLSET_TASKS", "").strip())
+
+
+def _mean_node_score(result, sample_scores) -> tuple[float | None, dict[str, float]]:
+    """R29 node score of an eval: mean over its panel of the per-task mean score.
+
+    Per-task mean score = mean of the job's sample scores (``sample_scores(job_dir)``, the
+    benchmark's ``EvolveHooks.sample_scores``). A panel task without scores keeps its rate
+    (its mean under a binary grader). (None, {}) when the job has no sample scores at all
+    (the eval keeps its own score).
+    """
+    try:
+        from .gate_units import node_score, units_from_scores
+        job = getattr(result, "job_dir", None)
+        _rates, job_means = units_from_scores(sample_scores(job) if job else {})
+    except Exception:  # noqa: BLE001 — scoring must not break an eval row
+        return None, {}
+    panel = list(getattr(result, "task_names", None) or [])
+    if not job_means or not panel:
+        return None, {}
+    rewards = dict(getattr(result, "task_rewards", None) or {})
+    means = {t: float(job_means[t]) if t in job_means else float(rewards.get(t, 0.0))
+             for t in panel}
+    return node_score(means), means
+
+
+def _task_pass_counts(raw: Any) -> dict[str, tuple[int, int]]:
+    """task -> (passes, n_samples) from an eval's rows, else {}.
+
+    Rows with ``passes``/``n_samples`` give them directly. Rows without, one per trial (a
+    task id repeated once per sample), are counted: a sample passes at reward > 0.99. One
+    row per task without counts says nothing.
+    """
+    out: dict[str, tuple[int, int]] = {}
+    rows = (raw or {}).get("per_task_results") if isinstance(raw, dict) else None
+    trials: dict[str, list[float]] = {}
+    for row in rows or []:
+        if not isinstance(row, dict) or row.get("task_id") is None:
+            continue
+        task = str(row["task_id"])
+        passes, n = row.get("passes"), row.get("n_samples")
+        if isinstance(passes, int) and isinstance(n, int) and n > 0:
+            out[task] = (passes, n)
+        else:
+            try:
+                trials.setdefault(task, []).append(float(row.get("reward") or 0.0))
+            except (TypeError, ValueError):
+                trials.setdefault(task, []).append(0.0)
+    for task, rewards in trials.items():
+        if task not in out and len(rewards) > 1:
+            out[task] = (sum(1 for r in rewards if r > 0.99), len(rewards))
+    return out
+
+
+def _eval_k(counts: dict[str, tuple[int, int]], meta: Any, label: str) -> int | None:
+    """Samples per task of one eval: its counts, then a stored ``k``/``_avg_at_k``, then
+    an ``@avg<k>`` / ``@k<k>`` label. None when the eval does not say."""
+    ns = {n for _p, n in counts.values()}
+    if len(ns) == 1:
+        return ns.pop()
+    if ns:
+        return max(ns)
+    if isinstance(meta, dict):
+        for key in ("k", "_avg_at_k"):
+            value = meta.get(key)
+            if isinstance(value, int) and value > 0:
+                return value
+    match = re.search(r"@(?:avg|k)(\d+)\b", str(label or ""))
+    return int(match.group(1)) if match else None
+
+
+def _eval_metadata(node_eval: Any) -> dict:
+    raw = getattr(node_eval, "metadata_json", None)
+    if isinstance(raw, str) and raw:
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+        return value if isinstance(value, dict) else {}
+    value = getattr(node_eval, "metadata", None)
+    return value if isinstance(value, dict) else {}
 
 
 def _collective_knowledge_on() -> bool:
@@ -998,6 +1135,14 @@ class IterationOutcome:
     mini_eval_n_errors: int | None = None
     failed_canary_tasks: list[str] = field(default_factory=list)
     mini_eval_net_gain: int | None = None
+    # gate_basis: task_mean only (left empty on the legacy gate). The mean of each task's
+    # sample scores, which that gate compares (R29), and the sample scores behind it.
+    partial_means_per_task: dict[str, float] = field(default_factory=dict)
+    scores_per_task: dict[str, list[float]] = field(default_factory=dict)
+    # Why an escalation was skipped (R51/R63), and the raw (child, parent) samples of an
+    # escalated task before pooling (R63); both printed in the gate record.
+    escalation_notes: dict[str, str] = field(default_factory=dict)
+    escalation_raw: dict[str, tuple[list[float], list[float]]] = field(default_factory=dict)
 
     def both_targets_pass(self, targets: list[str]) -> bool:
         return all(self.rewards_per_task.get(t, 0.0) >= 1.0 for t in targets)
@@ -1081,6 +1226,16 @@ class SelfEvolvePipeline:
         # for campaigns that don't name an evolver, so the native proposer is unaffected.
         run_config.apply_driver_knobs(cfg.config_path)
         run_config.activate_evolver_from_config(cfg.config_path)
+        # The benchmark's seams (beagle.benchmarks.base.EvolveHooks), resolved once from the
+        # campaign YAML's benchmark.name. Unresolved -> the no-op defaults and a warning
+        # (below, once the logger exists); under gate_basis: task_mean, which needs
+        # sample_scores, an unresolved benchmark is an error.
+        self._hooks, hooks_unresolved = _resolve_evolve_hooks(cfg.config_path)
+        if hooks_unresolved and cfg.gate_basis == "task_mean":
+            raise ValueError(
+                f"gate_basis: task_mean needs the benchmark's EvolveHooks.sample_scores, "
+                f"but the benchmark is unresolved: {hooks_unresolved}"
+            )
         # The supervisor pre-claims tasks against a specific pipeline_id, then
         # spawns the worker with `--pipeline-id <id>`. Honor that override so
         # the worker's claim-table reads see the supervisor's pre-claimed rows
@@ -1103,6 +1258,9 @@ class SelfEvolvePipeline:
         self.prompts_dir_path.mkdir(parents=True, exist_ok=True)
 
         self.log = _make_logger(f"selfevolve.{self.pipeline_id}", self.run_log_path)
+        if hooks_unresolved:
+            self.log.warning("benchmark EvolveHooks unresolved, using the no-op defaults: %s",
+                             hooks_unresolved)
 
         # Filled in by phases.
         self.parent_node: tree.Node | None = None
@@ -1134,6 +1292,17 @@ class SelfEvolvePipeline:
         # re-draw between those points would produce an incoherent node (pruning
         # prompt, additive gate), so it must be decided exactly once.
         self._prune_node: bool | None = None
+
+    @property
+    def hooks(self):
+        """The benchmark's EvolveHooks (set in ``__init__``). An object built without
+        ``__init__`` (``object.__new__``, as tests and the golden harness do) gets the no-op
+        defaults."""
+        hooks = self.__dict__.get("_hooks")
+        if hooks is None:
+            from beagle.benchmarks.base import EvolveHooks
+            hooks = EvolveHooks()
+        return hooks
 
     @contextmanager
     def _heartbeat_during_eval(self, label: str):
@@ -1301,6 +1470,322 @@ class SelfEvolvePipeline:
             + [t for t in (self.claimed_tasks or []) if t not in solved]
         ))
 
+    def _claimed_mini_rewards(self) -> dict[str, float]:
+        """Best mini-eval reward per claimed task across this pipeline's iterations."""
+        best: dict[str, float] = {}
+        for (raw,) in self.conn.execute(
+            "SELECT claimed_rewards_json FROM iteration_outcomes WHERE pipeline_id = ?",
+            (self.pipeline_id,),
+        ):
+            for task, reward in (json.loads(raw or "{}") or {}).items():
+                if reward is not None:
+                    best[task] = max(best.get(task, 0.0), float(reward))
+        return best
+
+    def _propagate_claimed_wins(self, final: eval_runner.EvalResult) -> None:
+        """Surface a claimed-task win the final eval did not measure (R9(a)).
+
+        A task the final eval measured keeps its final value: the mini-eval never
+        overrides it (a claimed task at 1/5 in the final panel was recorded solved from a
+        4/5 mini-eval). Only a claimed task missing from the final panel is propagated, at
+        its mini-eval reward, and only when that reward is a win (>= 1.0). Additive and
+        guarded: a failure degrades to no-op.
+        """
+        try:
+            measured = set(final.task_names or []) | set(final.task_rewards or {})
+            claimed = set(self.claimed_tasks or [])
+            wins = {
+                t: r for t, r in self._claimed_mini_rewards().items()
+                if t in claimed and r >= 1.0
+            }
+            skipped = sorted(t for t in wins if t in measured)
+            surfaced = {t: r for t, r in wins.items() if t not in measured}
+            if surfaced:
+                final.solved_tasks = sorted(set(final.solved_tasks) | set(surfaced))
+                final.task_rewards = {**(final.task_rewards or {}), **surfaced}
+                final.unsolved_tasks = [
+                    t for t in (final.unsolved_tasks or []) if t not in surfaced
+                ]
+            if surfaced or skipped:
+                self.log.info(
+                    "claimed-win propagation: surfaced %s skipped (measured in final) %s",
+                    sorted(surfaced), skipped,
+                )
+        except Exception as _e:  # noqa: BLE001 — degrades to no-op
+            self.log.warning("claimed-win propagation skipped: %s", _e)
+
+    # ── gate_basis: task_mean at finalize (R9(b), R18, R29, R33, R37, R42, R66) ────────────
+
+    def _task_mean_eval_score(self, result, metadata: dict[str, Any]) -> float | None:
+        """The score an eval row stores under task_mean: the mean of per-task mean scores
+        (R29/R37), with the pass-rate score, the per-task means and the true per-sample
+        counts (R18) in the metadata. A job without sample scores keeps its own score."""
+        score = result.score
+        mean_score, means = _mean_node_score(result, self.hooks.sample_scores)
+        if mean_score is not None:
+            metadata.setdefault("pass_rate_score", getattr(result, "pass_rate_score", result.score))
+            metadata.setdefault("task_mean_scores", {t: round(v, 6) for t, v in means.items()})
+            score = mean_score
+        counts = _task_pass_counts(getattr(result, "raw", None))
+        if counts:
+            # The true per-sample counts and k, for when this node is a parent (R18).
+            metadata.setdefault("task_passes", {t: [p, n] for t, (p, n) in counts.items()})
+            metadata.setdefault("k", _eval_k(counts, None, ""))
+        return score
+
+    def _claimed_task_deltas(
+        self,
+        *,
+        final: eval_runner.EvalResult,
+        parent_eval: tree.NodeEval | None,
+        parent_solved: list[str],
+    ) -> tuple[list[str], list[str]]:
+        """Improved/regressed for ``_finalize``: claimed tasks by mean score, canary drops.
+
+        Claimed task (R29/R37, means from ``_final_claimed_means``): improved when
+        ``gate_units.claim_rose(child, parent)``; regressed when child < parent - tol. A
+        parent with no score for a claimed task counts as 1.0 if it is in the parent's solved
+        set and 0.0 otherwise. A claimed task the child has no score for is in neither list.
+
+        Any other task (a canary) is never improved. It is regressed when the parent solved
+        it and the child no longer does.
+        """
+        from .gate_units import claim_rose
+        claimed = list(dict.fromkeys(self.claimed_tasks or []))
+        claimed_set = set(claimed)
+        child_means, parent_means = self._final_claimed_means(
+            final=final, parent_eval=parent_eval, parent_solved=parent_solved,
+        )
+        tol = self._final_claim_tolerances(parent_eval, claimed)
+        improved: list[str] = []
+        regressed: list[str] = []
+        for task in claimed:
+            if task not in child_means:
+                continue
+            child, parent = child_means[task], parent_means[task]
+            if claim_rose(child, parent):
+                improved.append(task)
+            elif child < parent - tol[task] - 1e-9:
+                regressed.append(task)
+        _, canary_regressed = tree.task_deltas(
+            parent_solved=[t for t in parent_solved if t not in claimed_set],
+            parent_unsolved=[],
+            child_solved=list(final.solved_tasks),
+            child_unsolved=[
+                t for t in final.failed_task_names if t not in claimed_set
+            ],
+        )
+        regressed += [t for t in canary_regressed if t not in regressed]
+        self.log.info(
+            "claimed-task deltas (mean score child vs parent): improved %s regressed %s "
+            "(canary regressed %s) tol %s",
+            improved, regressed, canary_regressed, {t: round(v, 3) for t, v in tol.items()},
+        )
+        return improved, regressed
+
+    def _final_claimed_means(
+        self,
+        *,
+        final: eval_runner.EvalResult,
+        parent_eval: tree.NodeEval | None,
+        parent_solved: list[str],
+    ) -> tuple[dict[str, float], dict[str, float]]:
+        """(child, parent) mean score of each claimed task the child measured (R29).
+
+        Child: the final job's sample scores. Parent: the sample scores of the stored eval
+        its rates come from (``job_log_path``). A side without scores for a task uses its
+        rate (the mean under a binary grader); a parent with neither counts 1.0 if the task
+        is in its solved set, else 0.0.
+        """
+        from .gate_units import units_from_scores
+        child_rates = dict(final.task_rewards or {})
+        parent_rates = dict(getattr(parent_eval, "task_rewards", None) or {})
+        child_job_means = self._final_child_means(final)
+        _r, parent_job_means = units_from_scores(
+            self._job_scores(getattr(parent_eval, "job_log_path", None)))
+        solved = set(parent_solved or [])
+        child: dict[str, float] = {}
+        parent: dict[str, float] = {}
+        for task in dict.fromkeys(self.claimed_tasks or []):
+            if task in child_job_means:
+                child[task] = float(child_job_means[task])
+            elif task in child_rates:
+                child[task] = float(child_rates[task])
+            else:
+                continue
+            if task in parent_job_means:
+                parent[task] = float(parent_job_means[task])
+            elif task in parent_rates:
+                parent[task] = float(parent_rates[task])
+            else:
+                parent[task] = 1.0 if task in solved else 0.0
+        return child, parent
+
+    def _final_child_means(self, final) -> dict[str, float]:
+        """The final job's per-task mean scores, with R66 re-run samples replacing a suspected
+        infra all-zero task."""
+        from .gate_units import pass_and_partial, units_from_scores
+        _r, means = units_from_scores(self._job_scores(getattr(final, "job_dir", None)))
+        for task, scores in (self.__dict__.get("_final_rerun") or {}).items():
+            means[task] = pass_and_partial(scores)[1]
+        return means
+
+    def _final_suspected_infra(self, final, parent_eval) -> None:
+        """R66 at finalize: re-run suspected-infra all-zero tasks of the final job once; the
+        replacements feed _final_child_means; the lines go to final_suspected_infra.txt."""
+        from .gate_units import pass_and_partial, units_from_scores
+        self._final_rerun = {}
+        self._pooled_parent = {}          # no escalation resamples outlive their iteration
+        try:
+            _r, parent_means = units_from_scores(
+                self._job_scores(getattr(parent_eval, "job_log_path", None)))
+
+            def parent_mean_of(task: str):
+                if task in parent_means:
+                    return parent_means[task]
+                scores = self._parent_ksample_scores(task)[0]
+                return pass_and_partial(scores)[1] if scores else None
+
+            self._final_rerun, lines = self._rerun_suspected_infra(
+                getattr(final, "job_dir", None), list(final.task_names or self.claimed_tasks or []),
+                parent_mean_of=parent_mean_of, iteration=0, suffix="_final_rerun_infra")
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("final suspected-infra check failed: %s", exc)
+            return
+        if lines:
+            try:
+                self._write_stage("final_suspected_infra.txt", "\n".join(lines))
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning("final_suspected_infra.txt not written: %s", exc)
+
+    def _final_claim_tolerances(self, parent_eval, tasks) -> dict[str, float]:
+        """R42: per claimed task "down" tolerance at finalize, from the parent's stored samples
+        (the same job the parent means come from); 0.05 each in fixed mode."""
+        from .gate_units import claim_tolerance
+        mode = self._gate_tolerance()
+        scores = (self._job_scores(getattr(parent_eval, "job_log_path", None))
+                  if mode == "parent_sd" else {})
+        return {t: claim_tolerance(scores.get(t) or [], mode) for t in tasks}
+
+    def _claimed_passes_improved(
+        self,
+        *,
+        final: eval_runner.EvalResult,
+        parent_eval: tree.NodeEval | None,
+        parent_solved: list[str],
+    ) -> bool:
+        """The ``improved`` flag of ``_finalize`` under ``final_keep_rule: claimed``.
+
+        Every canary must hold its floor on mean score (child mean >= parent mean -
+        margin). The claimed rule depends on the campaign (R33):
+        - no per-node full-set eval configured: ``claimed_verdict == "keep"`` (every
+          claimed mean >= parent - tol, one up per ``claim_rose``);
+        - a full-set eval configured: the claimed means' sum up by >= 0.10 (R29).
+        run.log prints ``keep rule: ...``. The pass counts are logged for reporting only.
+
+        Pass count of a task (R18), first source that has it:
+        (a) the final job's samples, ``self.hooks.sample_scores(final.job_dir)``: a pass is a
+            sample > 0.99 and n = the number of samples (the job's true k);
+        (b) the eval's rows (``passes``/``n_samples`` or one row per trial, ``_task_pass_counts``);
+        (c)/(d) round(rate * k), k = the job's samples per task from (a)/(b), else its stored
+            ``k``/``_avg_at_k`` or ``@avg<k>`` label (``_eval_k``); the confirm-k knob only
+            when none of these says.
+        The parent: the counts its stored eval recorded, else ``sample_scores`` on its eval job
+        dir, else round(rate * k) with its own k, else the child's k. A parent with no rate
+        counts k passes if the task is in its solved set, else 0.
+
+        Canaries are the final-panel tasks that are not claimed; one with no parent rate is
+        not a drop.
+        """
+        claimed = list(dict.fromkeys(self.claimed_tasks or []))
+        claimed_set = set(claimed)
+        child_rates = dict(final.task_rewards or {})
+        parent_rates = dict(getattr(parent_eval, "task_rewards", None) or {})
+        parent_solved_set = set(parent_solved)
+        from .gate_units import PASS_ABOVE
+
+        def counts_from_scores(job) -> dict[str, tuple[int, int]]:
+            return {t: (sum(1 for v in vals if v > PASS_ABOVE), len(vals))
+                    for t, vals in self._job_scores(job).items()}
+
+        child_counts = {
+            **_task_pass_counts(getattr(final, "raw", None)),
+            **counts_from_scores(getattr(final, "job_dir", None)),
+        }
+        k = _eval_k(child_counts, getattr(final, "raw", None), getattr(final, "subset", ""))
+        parent_meta = _eval_metadata(parent_eval)
+        parent_counts = {
+            **counts_from_scores(getattr(parent_eval, "job_log_path", None)),
+            **{str(t): (int(v[0]), int(v[1]))
+               for t, v in (parent_meta.get("task_passes") or {}).items()},
+        }
+        parent_k = _eval_k(
+            parent_counts, parent_meta, getattr(parent_eval, "subset_label", "") or "",
+        ) or k
+        k = k or _confirm_k_samples()
+        parent_k = parent_k or k
+
+        def child_passes_of(task: str) -> int:
+            if task in child_counts:
+                return child_counts[task][0]
+            return round(float(child_rates[task]) * k)
+
+        def parent_passes_of(task: str) -> int:
+            if task in parent_counts:
+                return parent_counts[task][0]
+            if task in parent_rates:
+                return round(float(parent_rates[task]) * parent_k)
+            return parent_k if task in parent_solved_set else 0
+
+        from .gate_units import (
+            canary_holds,
+            claimed_sum_improved,
+            claimed_verdict,
+            units_from_scores,
+        )
+        measured = [t for t in claimed if t in child_rates]
+        child_passes = sum(child_passes_of(t) for t in measured)
+        parent_passes = sum(parent_passes_of(t) for t in measured)
+        child_means, parent_means = self._final_claimed_means(
+            final=final, parent_eval=parent_eval, parent_solved=parent_solved,
+        )
+        child_job_means = self._final_child_means(final)
+        _r, parent_job_means = units_from_scores(
+            self._job_scores(getattr(parent_eval, "job_log_path", None)))
+        margin = _regression_margin()
+        below_floor: list[str] = []
+        for task in final.task_names or []:
+            if task in claimed_set or task not in child_rates or task not in parent_rates:
+                continue
+            c = float(child_job_means.get(task, child_rates[task]))
+            p = float(parent_job_means.get(task, parent_rates[task]))
+            if not canary_holds(c, p, margin):
+                below_floor.append(task)
+        if _fullset_eval_configured():
+            rule = "claimed sum +0.10"
+            claimed_ok = bool(child_means) and claimed_sum_improved(child_means, parent_means)
+        else:
+            # R33: no per-node full-set eval, so keep = the claimed_verdict rule (no sum clause).
+            rule = "claimed_verdict (no fullset)"
+            tol = self._final_claim_tolerances(parent_eval, list(child_means))
+            self.log.info("claimed tol %s (%s)", {t: round(v, 3) for t, v in tol.items()},
+                          self._gate_tolerance())
+            claimed_ok = bool(child_means) and \
+                claimed_verdict(child_means, parent_means, tol)[0] == "keep"
+        improved = claimed_ok and not below_floor
+        self.log.info(
+            "claimed passes (child k=%d, parent k=%d): child %d/%d parent %d/%d over %s "
+            "(reporting); claimed means child %s parent %s (sum %.3f vs %.3f); "
+            "canaries below floor on mean (margin %.2f) %s -> improved=%s",
+            k, parent_k, child_passes, k * len(measured), parent_passes, parent_k * len(measured),
+            measured, {t: round(v, 3) for t, v in child_means.items()},
+            {t: round(v, 3) for t, v in parent_means.items()},
+            sum(child_means.values()), sum(parent_means.values()),
+            margin, below_floor, improved,
+        )
+        self.log.info("keep rule: %s", rule)
+        return improved
+
     def _persist_node_eval_result(
         self,
         *,
@@ -1309,6 +1794,7 @@ class SelfEvolvePipeline:
         result: eval_runner.EvalResult,
         parent_eval: tree.NodeEval | None = None,
         metadata: dict[str, Any] | None = None,
+        deltas: tuple[list[str], list[str]] | None = None,
     ) -> tree.NodeEval:
         child_solved = list(result.solved_tasks)
         child_unsolved = list(result.unsolved_tasks)
@@ -1327,6 +1813,10 @@ class SelfEvolvePipeline:
                 child_solved=child_solved,
                 child_unsolved=child_failed,
             )
+        if self.cfg.gate_basis == "task_mean" and deltas is not None:
+            # The caller already computed them (``_finalize``: claimed tasks by mean score,
+            # canary drops).
+            improved_tasks, regressed_tasks = list(deltas[0]), list(deltas[1])
         # Stamp every eval row with the identity of the panel it was scored on.
         # A curve is only readable if its points share a denominator, and the
         # way that fails is silent: mini_dev_0801's one apparent improvement was
@@ -1338,6 +1828,8 @@ class SelfEvolvePipeline:
         metadata = dict(metadata or {})
         metadata.setdefault("panel_digest", _panel_digest(panel))
         metadata.setdefault("panel_size", len(panel))
+        if self.cfg.gate_basis == "task_mean":
+            result = dataclasses.replace(result, score=self._task_mean_eval_score(result, metadata))
         return tree.upsert_node_eval(
             self.conn,
             campaign=self.cfg.campaign,
@@ -1537,6 +2029,14 @@ class SelfEvolvePipeline:
                 if node and node.status == "in_progress":
                     tree.update_node(self.conn, self.child_node.id, status="failed")
         except Exception:
+            pass
+        try:                    # R68(4): close this pipeline's open iteration row too
+            with tree.transaction(self.conn):
+                self.conn.execute(
+                    "UPDATE iteration_outcomes SET outcome = 'failed', reason = ? "
+                    "WHERE pipeline_id = ? AND outcome = 'running'",
+                    (f"pipeline failed: {msg}"[:500], self.pipeline_id))
+        except Exception:  # noqa: BLE001, S110 — best effort, like the node update above
             pass
         self.log.error("pipeline %s marked failed: %s", self.pipeline_id, msg)
 
@@ -2082,16 +2582,23 @@ class SelfEvolvePipeline:
         # entirely (the root is the floor every merge candidate is compared
         # against). Use the same subset_final score search_eval_by_node reads, so
         # nodes.score and the eval agree.
+        root_score = result_for_pool.score
+        if self.cfg.gate_basis == "task_mean":
+            # R37(2): the same R29 mean _persist_node_eval_result stored on the subset_final
+            # row (a no_change child copies parent_node.score, so it must be the mean too).
+            mean_score, _means = _mean_node_score(result_for_pool, self.hooks.sample_scores)
+            if mean_score is not None:
+                root_score = mean_score
         tree.update_node(
             self.conn,
             self.parent_node.id,
             status="completed",
-            score=result_for_pool.score,
+            score=root_score,
         )
         self.parent_node = tree.get_node(self.conn, self.parent_node.id)
         self.log.info(
             "parent score: %.4f (%d failing tasks recorded)",
-            result_for_pool.score, len(result_for_pool.failed_task_names),
+            root_score, len(result_for_pool.failed_task_names),
         )
         # If this parent is a root (parent_id IS NULL), refresh its works.md
         # with the final baseline summary now that we have a real score +
@@ -2407,7 +2914,8 @@ class SelfEvolvePipeline:
                 )
                 time.sleep(delay)
 
-    def _run_mini_eval(self, mini_tasks: list[str], *, iteration: int, _k_override: int | None = None):
+    def _run_mini_eval(self, mini_tasks: list[str], *, iteration: int, _k_override: int | None = None,
+                       _job_suffix: str = "", _cwd: Path | None = None):
         """Run the inner-loop mini-eval, denoised to an avg@k majority vote when
         ``cfg.mini_eval_k_samples > 1``.
 
@@ -2416,14 +2924,18 @@ class SelfEvolvePipeline:
         so the call site is identical whether we ran k=1 (legacy single trial)
         or k>=3 (majority vote per task). Reuses ``run_subset_sampled`` so the
         candidate-commit injection / Express relay / cluster path is unchanged.
+
+        ``_job_suffix`` / ``_cwd`` serve the task_mean gate's extra draws (R58/R66): a
+        distinct job name, and a parent-commit eval dir. Their defaults change nothing.
         """
         env_k = os.environ.get("DARWINX_EVAL_MINI_EVAL_K", "").strip()
         k = _k_override if _k_override else max(1, int(env_k) if env_k.isdigit() else int(self.cfg.mini_eval_k_samples))
-        job_name = f"iter_{iteration}_{self.pipeline_id}"
+        job_name = f"iter_{iteration}_{self.pipeline_id}{_job_suffix}"
+        eval_cwd = _cwd or self.worktree.eval_dir
         tee = getattr(self, "run_log_path", None)
         if k <= 1:
             res = eval_runner.run_subset(
-                config_path=self.cfg.config_path, cwd=self.worktree.eval_dir,
+                config_path=self.cfg.config_path, cwd=eval_cwd,
                 task_names=mini_tasks, job_name=job_name, tee_log_path=tee,
             )
             # k=1 has no sampling spread; pass-rate degrades to the binary reward.
@@ -2433,7 +2945,7 @@ class SelfEvolvePipeline:
                 pass
             return res
         sres = eval_runner.run_subset_sampled(
-            config_path=self.cfg.config_path, cwd=self.worktree.eval_dir,
+            config_path=self.cfg.config_path, cwd=eval_cwd,
             task_names=mini_tasks, k_samples=k, job_name=job_name, tee_log_path=tee,
         )
         # Majority vote over k samples -> denoised 0/1 per task. Kept as the
@@ -2463,7 +2975,10 @@ class SelfEvolvePipeline:
         verdict is BORDERLINE (coin-flip band 0.34-0.67) and DARWINX_GATE_ESCALATE_K>k
         is set, re-runs the SAME tasks at the higher k before the accept/revert
         decision. Protects the rare real improver from k-noise without paying high-k
-        on clear-cut cases. Default OFF (env unset => behaviour unchanged)."""
+        on clear-cut cases. Default OFF (env unset => behaviour unchanged).
+
+        Under gate_basis: task_mean the borderline re-run is replaced by
+        :meth:`_redraw_ambiguous_claimed`."""
         res = self._run_mini_eval(mini_tasks, iteration=iteration)
         env_k = os.environ.get("DARWINX_EVAL_MINI_EVAL_K", "").strip()
         base_k = max(1, int(env_k) if env_k.isdigit() else int(self.cfg.mini_eval_k_samples))
@@ -2471,6 +2986,8 @@ class SelfEvolvePipeline:
             esc_k = int(os.environ.get("DARWINX_GATE_ESCALATE_K", "0") or "0")
         except ValueError:
             esc_k = 0
+        if self.cfg.gate_basis == "task_mean":
+            return self._redraw_ambiguous_claimed(res, iteration=iteration, base_k=base_k, esc_k=esc_k)
         score = getattr(res, "score", None)
         if esc_k > base_k and score is not None and 0.34 <= float(score) <= 0.67:
             self.log.info(
@@ -2479,6 +2996,76 @@ class SelfEvolvePipeline:
             )
             return self._run_mini_eval(mini_tasks, iteration=iteration, _k_override=esc_k)
         return res
+
+    def _redraw_ambiguous_claimed(self, res, *, iteration: int, base_k: int, esc_k: int):
+        """gate_basis: task_mean. When ``esc_k`` (DARWINX_GATE_ESCALATE_K) is above the screen k,
+        a claimed task whose screen pass rate is exactly 1/3 or 2/3 is re-run alone at ``esc_k``
+        and the redrawn rate and sample scores replace the screen's before accept/revert. Clear
+        rates (0 or 1) and canaries stay on the cheap screen. The redraw is recorded in
+        ``escalate.json`` beside the screen job. Sample scores come from ``hooks.sample_scores``."""
+        from .gate_units import node_score, pass_and_partial
+        rates = dict(getattr(res, "task_pass_rates", None) or {})
+        ambiguous = [
+            t for t in (self.claimed_tasks or [])
+            if _pass_rate_is_one_or_two_thirds(rates.get(t, -1.0))
+        ]
+        if not (esc_k > base_k and ambiguous):
+            return res
+        self.log.info(
+            "[gate] claimed tasks at 1/3 or 2/3 %s (k=%d) -> redraw at k=%d before the verdict",
+            {t: rates[t] for t in ambiguous}, base_k, esc_k,
+        )
+        esc = self._run_mini_eval(
+            ambiguous, iteration=iteration, _k_override=esc_k, _job_suffix="_escalate",
+        )
+        rewards = dict(getattr(res, "task_rewards", None) or {})
+        esc_rates = dict(getattr(esc, "task_pass_rates", None) or {})
+        esc_rewards = dict(getattr(esc, "task_rewards", None) or {})
+        scores = self._job_scores(getattr(res, "job_dir", None))
+        esc_scores = self._job_scores(getattr(esc, "job_dir", None))
+        replaced: dict[str, float] = {}
+        for task_id in ambiguous:
+            if task_id not in esc_rates:
+                self.log.info(
+                    "[gate] escalate task %s produced no k=%d rate; keeping the k=%d rate",
+                    task_id, esc_k, base_k,
+                )
+                continue
+            rates[task_id] = float(esc_rates[task_id])
+            rewards[task_id] = float(esc_rewards.get(
+                task_id, 1.0 if rates[task_id] >= 0.5 else 0.0,
+            ))
+            if esc_scores.get(task_id):
+                scores[task_id] = list(esc_scores[task_id])
+            replaced[task_id] = rates[task_id]
+        means = {t: pass_and_partial(v)[1] for t, v in scores.items()}
+        if rates and _fractional_gate_on():
+            score = sum(rates.values()) / len(rates)
+        else:
+            score = sum(rewards.values()) / len(rewards) if rewards else 0.0
+        if means:
+            score = node_score(means)
+        counts = {t: len(v) for t, v in scores.items()}
+        n_trials = sum(counts.values()) if counts else int(getattr(res, "n_trials", 0) or 0)
+        note = {
+            "screen_k": base_k,
+            "escalate_k": esc_k,
+            "redrawn": dict(replaced),
+            "escalate_job_dir": str(getattr(esc, "job_dir", "")),
+        }
+        try:
+            (Path(res.job_dir) / "escalate.json").write_text(
+                json.dumps(note, indent=2, sort_keys=True) + "\n"
+            )
+        except (OSError, TypeError):
+            self.log.warning("could not write escalate.json under %s", getattr(res, "job_dir", None))
+        self.log.info("[gate] escalate redraw applied %s", note["redrawn"])
+        return SimpleNamespace(
+            job_dir=res.job_dir, score=score, n_trials=n_trials,
+            n_errors=0, task_rewards=rewards, task_pass_rates=rates,
+            task_partial_means=means, task_scores=scores,
+            task_sample_counts=counts, escalate_job_dir=getattr(esc, "job_dir", None),
+        )
 
     def _mini_eval_net_gain(self, outcome: IterationOutcome) -> int:
         return self._resolver_mini_eval_stats(outcome).net_gain
@@ -2990,6 +3577,8 @@ class SelfEvolvePipeline:
             return True
 
     def _mini_eval_accepts(self, outcome: IterationOutcome) -> bool:
+        if self.cfg.gate_basis == "task_mean" and self.cfg.pipeline_kind != "regression_resolve":
+            return self._task_mean_accepts(outcome)
         if self.cfg.pipeline_kind != "regression_resolve":
             rv = self._reasoned_verdict_decision(outcome)
             if rv is not None:
@@ -3007,6 +3596,550 @@ class SelfEvolvePipeline:
             )
             and stats.rate_margin >= self.cfg.resolver_mini_eval_min_rate_margin
         )
+
+    # ── gate_basis: task_mean (R29 and the canary loop: R42, R51, R58, R63, R66) ────────────
+    # Everything below runs only when cfg.gate_basis == "task_mean". The per-task sample
+    # scores come from the benchmark through self.hooks.sample_scores(job_dir).
+
+    def _job_scores(self, job) -> dict[str, list[float]]:
+        """task -> sample scores of one eval job, via the benchmark hook; {} when unreadable."""
+        if not job:
+            return {}
+        try:
+            got = self.hooks.sample_scores(job) or {}
+        except Exception as exc:  # noqa: BLE001 — a hook must never break the gate
+            self.log.warning("sample_scores(%s) failed: %s", job, exc)
+            return {}
+        return {str(t): [float(v) for v in vals] for t, vals in got.items() if vals}
+
+    def _task_mean_accepts(self, outcome: IterationOutcome) -> bool:
+        """The task_mean Layer-3 decision for a non-resolver node: a code-lane node takes the
+        code gate; otherwise the reasoned verdict when it is on, else the skill gate."""
+        if self._is_code_node():
+            return self._code_gate_accepts(outcome)
+        rv = self._reasoned_verdict_decision(outcome)
+        if rv is not None:
+            return rv
+        return self._skill_gate_accepts(outcome)
+
+    def _is_code_node(self) -> bool:
+        """Whether this node is in the code lane. Lane selection is not configured yet, so
+        every node takes the skill gate (the same rule, labelled ``skill``)."""
+        return False
+
+    def _gate_tolerance(self) -> str:
+        """R42: ``fixed`` (0.05 claimed / regression margin canary) or ``parent_sd``."""
+        mode = str(getattr(self.cfg, "gate_tolerance", "fixed") or "fixed")
+        return mode if mode in ("fixed", "parent_sd") else "fixed"
+
+    def _canary_escalate_k(self) -> int:
+        """Extra samples drawn per tripped canary (and, with escalate_claimed, per deciding
+        claimed task). 0 / unset leaves the screen decision."""
+        try:
+            return max(0, int(self.cfg.canary_escalate_k or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _attach_task_mean_scores(self, outcome: IterationOutcome, mini) -> None:
+        """Per-task sample scores of the mini-eval onto the outcome; the pass rate becomes the
+        share of samples above 0.99 and the mini-eval score the mean of per-task means."""
+        from .gate_units import node_score, units_from_scores
+        scores = getattr(mini, "task_scores", None)
+        if not isinstance(scores, dict):
+            scores = self._job_scores(getattr(mini, "job_dir", None))
+        scores = {str(t): [float(v) for v in vals] for t, vals in scores.items() if vals}
+        rates, means = units_from_scores(scores)
+        outcome.scores_per_task = scores
+        outcome.partial_means_per_task = means
+        if rates:
+            outcome.pass_rates_per_task = {**outcome.pass_rates_per_task, **rates}
+        if means:
+            outcome.mini_eval_score = node_score(means)
+
+    def _claimed_mean_verdict(self, outcome: IterationOutcome, label: str) -> str:
+        """R29 mini-eval rule over the claimed tasks' mean scores.
+
+        ``missing`` when a claimed task has no child measurement; ``down`` when a
+        claimed child mean is below parent mean - tol (0.05, or R42's parent sd); ``keep``
+        when at least one meets ``claim_rose``; otherwise ``no_change``. Parent means come
+        from the parent's stored k samples. A task without sample scores on a side uses that
+        side's pass rate, which is its mean under a binary grader.
+        """
+        from .gate_units import claim_tolerance, claimed_verdict, format_mean
+        mode = self._gate_tolerance()
+        child: dict[str, float] = {}
+        parent: dict[str, float] = {}
+        tol: dict[str, float] = {}
+        for task in self.claimed_tasks:
+            mean = (outcome.partial_means_per_task or {}).get(task)
+            if mean is None:
+                mean = outcome.pass_rates_per_task.get(task)
+            if mean is None:
+                self.log.info("%s gate: %s has no k-sample mean", label, task)
+                return "missing"
+            rate, parent_mean, source = self._parent_ksample_pass_rate(task)
+            if parent_mean is None:
+                parent_mean = rate
+            if parent_mean is None:
+                parent_mean, source = 0.0, "root baseline absent"
+            try:   # the printed ``mean 0.62 (3/5)`` and, in parent_sd mode, the R42 tolerance
+                parent_scores = self._parent_ksample_scores(task)[0]
+            except Exception:  # noqa: BLE001 — the print must not decide
+                parent_scores = []
+            child[task], parent[task] = float(mean), float(parent_mean)
+            tol[task] = claim_tolerance(parent_scores, mode)
+            self.log.info(
+                "%s gate %s child %s parent %s child_mean=%.3f parent_mean=%.3f tol=%.3f source=%s",
+                label, task, format_mean((outcome.scores_per_task or {}).get(task)),
+                format_mean(parent_scores), child[task], parent[task], tol[task], source,
+            )
+        verdict, tasks = claimed_verdict(child, parent, tol)
+        self.log.info("%s gate verdict %s %s", label, verdict, tasks)
+        return verdict
+
+    def _code_gate_accepts(self, outcome: IterationOutcome) -> bool:
+        """R29: claimed means within tolerance of the parent, one up per claim_rose; canaries
+        hold (the comparison already stored on the outcome)."""
+        if not outcome.canary_passed:
+            self.log.info("code gate: canary did not hold %s", outcome.failed_canary_tasks)
+            return False
+        return self._claimed_mean_verdict(outcome, "code") == "keep"
+
+    def _skill_gate_accepts(self, outcome: IterationOutcome) -> bool:
+        """Same rule as the code gate, for a skill (default-lane) node. A flat child is
+        ``no_change``; ``_skill_gate_detail`` records why."""
+        self._skill_gate_detail = "reject"
+        if not outcome.canary_passed:
+            self._skill_gate_detail = "canary"
+            self.log.info("skill gate: canary did not hold %s", outcome.failed_canary_tasks)
+            return False
+        verdict = self._claimed_mean_verdict(outcome, "skill")
+        self._skill_gate_detail = verdict
+        return verdict == "keep"
+
+    def _task_mean_failed_canaries(self, outcome: IterationOutcome, canary: list[str],
+                                   i: int) -> list[str]:
+        """R29 canary floor: a canary fails when its child mean falls below the parent's
+        k-sample mean minus the regression margin (R42 leaves this floor fixed).
+
+        Before the verdict: R66 re-runs an all-zero task on a strong parent (only with
+        ``rerun_allzero_parent_min``). With ``canary_escalate_k`` a tripped canary draws that
+        many extra samples on child and parent (R58: one batch; R51: not when even the best
+        case cannot hold) and is judged on the pooled means; with ``escalate_claimed`` the
+        deciding claimed tasks join the same batch (R63).
+        """
+        from .gate_units import canary_holds, escalation_unreachable, format_mean, pass_and_partial
+        self._pooled_parent = {}                   # R63: task -> parent scores incl. resamples
+        self._suspect_lines = []
+        margin = _regression_margin()
+        extra = self._canary_escalate_k()
+        if self.cfg.rerun_allzero_parent_min is not None:
+            def _parent_mean_of(task: str):
+                scores = self._parent_ksample_scores(task)[0]
+                return pass_and_partial(scores)[1] if scores else None
+
+            try:
+                replaced, self._suspect_lines = self._rerun_suspected_infra(
+                    outcome.mini_eval_job_dir, list(self.claimed_tasks or []) + list(canary or []),
+                    parent_mean_of=_parent_mean_of, iteration=i, suffix="_rerun_infra")
+            except Exception as exc:  # noqa: BLE001 — the zeros stand
+                self.log.warning("suspected-infra check failed: %s", exc)
+                replaced = {}
+            for task_id, scores in replaced.items():
+                child_rate, child_mean = pass_and_partial(scores)
+                outcome.scores_per_task[task_id] = list(scores)
+                outcome.pass_rates_per_task[task_id] = child_rate
+                outcome.partial_means_per_task[task_id] = child_mean
+                outcome.rewards_per_task[task_id] = 1.0 if child_rate >= 0.5 else 0.0
+        escalate: dict[str, list[float]] = {}     # R58: tripped canaries, escalated as one batch
+        verdict: dict[str, bool] = {}
+        for task_id in canary:
+            child_scores = list(outcome.scores_per_task.get(task_id) or [])
+            child_mean = outcome.partial_means_per_task.get(task_id)
+            if child_mean is None:
+                child_mean = outcome.pass_rates_per_task.get(task_id)
+            if child_mean is None:
+                continue
+            parent_scores, source = self._parent_ksample_scores(task_id)
+            if not parent_scores:
+                self.log.info(
+                    "canary %s child %s has no parent k-sample mean; not a regression",
+                    task_id, format_mean(child_scores),
+                )
+                continue
+            parent_mean = pass_and_partial(parent_scores)[1]
+            self.log.info(
+                "canary %s child %s parent %s floor=%.3f tol=%.3f source=%s",
+                task_id, format_mean(child_scores), format_mean(parent_scores),
+                parent_mean - margin, margin, source,
+            )
+            holds = canary_holds(child_mean, parent_mean, margin)
+            if not holds and extra > 0:
+                # R51: no escalation when even all-1.0 extra samples cannot reach the floor.
+                skip_note = escalation_unreachable(
+                    child_scores or [child_mean], parent_scores, margin, extra,
+                    parent_redrawn=len(parent_scores) < 6)   # the batch redraws a parent < 6
+                if skip_note:
+                    self.log.info("canary %s %s", task_id, skip_note)
+                    outcome.escalation_notes[task_id] = skip_note
+                else:
+                    escalate[task_id] = parent_scores      # R58: drawn below, in one batch
+            verdict[task_id] = holds
+        if self.cfg.escalate_claimed:
+            claimed_escalate = self._claimed_escalation(outcome, set(escalate) | set(canary or []))
+            for task_id, parent_scores in claimed_escalate.items():
+                escalate.setdefault(task_id, parent_scores)
+        outcome.escalation_raw = {
+            t: (list(outcome.scores_per_task.get(t) or []), list(escalate[t])) for t in escalate}
+        if escalate:
+            try:
+                pooled = self._escalate_tripped_canaries(dict(escalate), i, outcome.mini_eval_job_dir)
+            except Exception as exc:  # noqa: BLE001 — keep the screen trips
+                for task_id in escalate:
+                    self.log.warning("canary escalation failed for %s: %s", task_id, exc)
+                pooled = {}
+            for task_id, (pooled_parent, pooled_child) in pooled.items():
+                if pooled_parent and pooled_child:
+                    child_rate, child_mean = pass_and_partial(pooled_child)
+                    parent_mean = pass_and_partial(pooled_parent)[1]
+                    outcome.scores_per_task[task_id] = pooled_child
+                    outcome.pass_rates_per_task[task_id] = child_rate
+                    outcome.partial_means_per_task[task_id] = child_mean
+                    outcome.rewards_per_task[task_id] = 1.0 if child_rate >= 0.5 else 0.0
+                    self._pooled_parent[task_id] = list(pooled_parent)    # R63: the verdicts read it
+                    if task_id in verdict:
+                        verdict[task_id] = canary_holds(child_mean, parent_mean, margin)
+        return [t for t in verdict if not verdict[t]]
+
+    def _parent_ksample_scores(self, task: str) -> tuple[list[float], str]:
+        """The parent's k sample scores for ``task`` and where they came from.
+
+        This iteration's pooled escalation resamples first (R63). Then the nearest ancestor:
+        per node its mini-eval jobs (a parent top-up is one), its own job, its stored evals.
+        A job with fewer than 2 samples of the task is skipped.
+        """
+        from .gate_units import ancestor_scores
+        pooled = (self.__dict__.get("_pooled_parent") or {}).get(task)
+        if pooled:
+            return list(pooled), "pooled with escalation resamples"
+
+        def jobs_of(node) -> list[str]:
+            jobs: list[str] = []
+            try:
+                rows = self.conn.execute(
+                    "SELECT mini_eval_job_path FROM iteration_outcomes "
+                    "WHERE node_id = ? AND mini_eval_job_path IS NOT NULL "
+                    "ORDER BY created_at DESC",
+                    (node.id,),
+                ).fetchall()
+                jobs.extend(str(row[0]) for row in rows if row[0])
+            except Exception:  # noqa: BLE001, S110 — a DB without the table has no jobs
+                pass
+            if getattr(node, "job_log_path", None):
+                jobs.append(str(node.job_log_path))
+            try:
+                rows = self.conn.execute(
+                    "SELECT job_log_path FROM node_evals "
+                    "WHERE node_id = ? AND job_log_path IS NOT NULL "
+                    "ORDER BY created_at DESC",
+                    (node.id,),
+                ).fetchall()
+                jobs.extend(str(row[0]) for row in rows if row[0])
+            except Exception:  # noqa: BLE001, S110 — a DB without the table has no jobs
+                pass
+            return jobs
+
+        return ancestor_scores(self.parent_node, lambda nid: tree.get_node(self.conn, nid),
+                               jobs_of, task, self._job_scores)
+
+    def _parent_ksample_pass_rate(self, task: str) -> tuple[float | None, float | None, str]:
+        """Nearest ancestor k-sample (pass rate, mean score, source) for ``task``."""
+        from .gate_units import pass_and_partial
+        scores, source = self._parent_ksample_scores(task)
+        if not scores:
+            return None, None, ""
+        rate, mean = pass_and_partial(scores)
+        return rate, mean, source
+
+    def _parent_sample_counts(self, task: str) -> tuple[int, int] | None:
+        """(passes, n) from the same ancestor job the parent k-rate uses."""
+        from .gate_units import PASS_ABOVE
+        scores, _source = self._parent_ksample_scores(task)
+        if not scores:
+            return None
+        return sum(1 for value in scores if value > PASS_ABOVE), len(scores)
+
+    def _infra_signals(self, job, tasks) -> dict[str, list[str]]:
+        """``<sample dir> <kind>`` for every sample dir of ``tasks`` under ``job`` that the
+        benchmark's ``classify_infra`` hook flags. A sample dir is named ``<task>`` or
+        ``<task>__<suffix>`` and sits at ``job/<sample>`` or ``job/<benchmark>/<sample>``; a
+        matching dir is not descended into, and nothing deeper is looked at. Display only:
+        never changes a score."""
+        out: dict[str, list[str]] = {str(t): [] for t in tasks}
+        seen: set[str] = set()
+
+        def match(folder: Path) -> bool:
+            base = folder.name.split("__", 1)[0]
+            if base not in out:
+                return False
+            if folder.name not in seen:
+                seen.add(folder.name)
+                kind = self.hooks.classify_infra(folder)
+                if kind:
+                    out[base].append(f"{folder.name} {kind}")
+            return True
+
+        def subdirs(folder: Path) -> list[Path]:
+            return sorted(p for p in folder.iterdir() if p.is_dir())
+
+        if not Path(job).is_dir():
+            return out
+        for first in subdirs(Path(job)):
+            if not match(first):
+                for second in subdirs(first):
+                    match(second)
+        return out
+
+    def _display_signals(self, job, task: str) -> list[str]:
+        """``<sample> <signal>`` for the display-only signals the benchmark puts on the
+        ``sample_scores(samples=True)`` rows of ``task`` in ``job`` (R69). Shown, never a verdict."""
+        try:
+            rows = self.hooks.sample_scores(job, samples=True) or {}
+        except Exception:  # noqa: BLE001 — display only
+            return []
+        return [f"{s.get('sample')} {sig}" for s in rows.get(str(task)) or [] if isinstance(s, dict)
+                for sig in s.get("signals") or []]
+
+    def _rerun_suspected_infra(self, job, tasks, *, parent_mean_of, iteration: int,
+                               suffix: str) -> tuple[dict[str, list[float]], list[str]]:
+        """R66: a task whose child samples are ALL 0.0 while the parent mean is at least
+        ``rerun_allzero_parent_min`` is suspected infra. Its samples are re-run ONCE (same k,
+        one job for all such tasks) and replaced when the re-run has a non-zero sample; an
+        all-zero re-run leaves the zeros standing. The benchmark's ``classify_infra`` hits go
+        to the gate record. Returns (task -> replacement scores, record lines)."""
+        from .gate_units import format_mean
+        threshold = self.cfg.rerun_allzero_parent_min
+        if not job or threshold is None:
+            return {}, []
+        job_scores = self._job_scores(job)
+        suspects: dict[str, tuple[list[float], float]] = {}
+        for task in dict.fromkeys(str(t) for t in tasks or []):
+            child = list(job_scores.get(task) or [])
+            if not child or any(v > 1e-9 for v in child):
+                continue
+            parent = parent_mean_of(task)
+            if parent is None or parent < float(threshold) - 1e-9:
+                continue
+            suspects[task] = (child, float(parent))
+        if not suspects:
+            return {}, []
+        try:
+            signals = self._infra_signals(job, suspects)
+        except Exception as exc:  # noqa: BLE001 — display only
+            self.log.warning("suspected infra: classify_infra scan failed: %s", exc)
+            signals = {}
+        k = max(len(child) for child, _p in suspects.values())
+        try:
+            rerun = self._run_mini_eval(list(suspects), iteration=iteration, _k_override=k,
+                                        _job_suffix=suffix)
+            rerun_scores = self._job_scores(getattr(rerun, "job_dir", None))
+        except Exception as exc:  # noqa: BLE001 — the zeros stand
+            self.log.warning("suspected infra re-run failed: %s", exc)
+            rerun_scores = {}
+        replaced: dict[str, list[float]] = {}
+        lines: list[str] = []
+        for task, (_child, parent) in suspects.items():
+            new = list(rerun_scores.get(task) or [])
+            if new and any(v > 1e-9 for v in new):
+                replaced[task] = new
+                result = format_mean(new)
+            else:
+                result = (format_mean(new) if new else "not measured") + "; zeros stand"
+            found = list(signals.get(task) or [])
+            line = (f"suspected infra: {task} all-zero vs parent {parent:.2f}; errors: {len(found)}; "
+                    f"re-run -> {result}")
+            shown = self._display_signals(job, task)
+            if shown:
+                line += f"; display-only signals: {', '.join(shown)}"
+            self.log.info("%s", line)
+            lines.append(line)
+            lines += [f"  {e}" for e in found[:10]] or ["  none found"]
+        return replaced, lines
+
+    def _claimed_escalation(self, outcome, skip: set[str]) -> dict[str, list[float]]:
+        """R63: the claimed tasks that decide the verdict, to escalate in the R58 batch: every
+        task carrying claim_rose and, when one does, every task that dropped beyond its
+        tolerance (unless R51 says even the best case cannot get it back within tolerance).
+        Without a claim_rose task the verdict cannot become keep, so nothing is drawn.
+        task -> parent scores."""
+        extra = self._canary_escalate_k()
+        if extra <= 0:
+            return {}
+        from .gate_units import (
+            claim_rose,
+            claim_tolerance,
+            escalation_unreachable,
+            pass_and_partial,
+        )
+        mode = self._gate_tolerance()
+        rose, dropped = {}, {}
+        for task in self.claimed_tasks or []:
+            if task in skip:
+                continue
+            mean = (outcome.partial_means_per_task or {}).get(task)
+            if mean is None:
+                mean = (outcome.pass_rates_per_task or {}).get(task)
+            parent = self._parent_ksample_scores(task)[0]
+            if mean is None or not parent:
+                continue
+            pmean = pass_and_partial(parent)[1]
+            if claim_rose(mean, pmean):
+                rose[task] = parent
+            elif mean < pmean - claim_tolerance(parent, mode) - 1e-9:
+                child = list((outcome.scores_per_task or {}).get(task) or []) or [mean]
+                note = escalation_unreachable(child, parent, claim_tolerance(parent, mode),
+                                              extra, parent_redrawn=len(parent) < 6)
+                if note:
+                    self.log.info("claimed %s %s", task, note)
+                    outcome.escalation_notes[task] = note
+                    continue
+                dropped[task] = parent
+        if not rose:
+            # With no claim_rose on the raw samples the verdict is "no claim_rose" whatever the
+            # drops do, so they are not drawn; recorded per task.
+            for task in dropped:
+                self.log.info("claimed %s escalation skipped: no claim_rose", task)
+                outcome.escalation_notes[task] = "escalation skipped: no claim_rose"
+            return {}
+        self.log.info("claimed escalation: claim_rose %s, dropped %s", " ".join(rose) or "-",
+                      " ".join(dropped) or "-")
+        return {**rose, **dropped}
+
+    def _parent_eval_dir(self, sha: str):
+        """R58: a throwaway eval dir whose ``monet_code`` is a detached git worktree at ``sha``,
+        so a parent-commit eval runs beside a child-commit eval of the pipeline worktree."""
+        import uuid
+
+        @contextmanager
+        def ctx():
+            monet = Path(self.worktree.monet_dir)
+            base = Path(self.worktree.eval_dir)
+            box = base.parent / f"{base.name}__parent_{sha[:8]}_{uuid.uuid4().hex[:8]}"
+            box.mkdir(parents=True)
+            added = subprocess.run(["git", "-C", str(monet), "worktree", "add", "--detach",
+                                    str(box / "monet_code"), sha], capture_output=True, text=True,
+                                   check=False)
+            if added.returncode != 0:
+                shutil.rmtree(box, ignore_errors=True)
+                raise RuntimeError((added.stderr or "git worktree add failed").strip())
+            try:
+                yield box
+            finally:
+                subprocess.run(["git", "-C", str(monet), "worktree", "remove", "--force",
+                                str(box / "monet_code")], capture_output=True, text=True, check=False)
+                shutil.rmtree(box, ignore_errors=True)
+                subprocess.run(["git", "-C", str(monet), "worktree", "prune"], capture_output=True,
+                               check=False)
+        return ctx()
+
+    def _escalate_tripped_canaries(
+        self, parent_scores_of: dict[str, list[float]], iteration: int, node_job,
+    ) -> dict[str, tuple[list[float], list[float]]]:
+        """R58: the escalation of every tripped task as ONE batch: a child-commit eval of all
+        the tasks (x canary_escalate_k) and a parent-commit eval of those whose parent has < 6
+        samples (x canary_escalate_k), started together and both awaited. Returns
+        task -> pooled (parent, node) scores."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        from .gate_units import format_mean
+        extra = self._canary_escalate_k()
+        tasks = list(parent_scores_of)
+        parent_sha = self.parent_node.commit_sha if self.parent_node else None
+        parent_tasks = [t for t in tasks if len(parent_scores_of[t]) < 6] if parent_sha else []
+        suffix = "_canary_" + "_".join(tasks)
+
+        def child():
+            return self._run_mini_eval(tasks, iteration=iteration, _k_override=extra, _job_suffix=suffix)
+
+        def parent():
+            with self._parent_eval_dir(parent_sha) as box:
+                return self._run_mini_eval(parent_tasks, iteration=iteration, _k_override=extra,
+                                           _job_suffix=suffix + "_parent", _cwd=box)
+
+        self.log.info("canary escalation batch: child %s x%d, parent %s x%d (%d samples, concurrent)",
+                      " ".join(tasks), extra, " ".join(parent_tasks) or "-", extra,
+                      extra * (len(tasks) + len(parent_tasks)))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fc = pool.submit(child)
+            fp = pool.submit(parent) if parent_tasks else None
+            drawn = fc.result()
+            parent_drawn = fp.result() if fp is not None else None
+        node_scores_of = self._job_scores(node_job)
+        drawn_scores = self._job_scores(getattr(drawn, "job_dir", None))
+        parent_drawn_scores = (self._job_scores(getattr(parent_drawn, "job_dir", None))
+                               if parent_drawn is not None else {})
+        out = {}
+        for task in tasks:
+            node_scores = list(node_scores_of.get(task) or []) + list(drawn_scores.get(task) or [])
+            pooled_parent = list(parent_scores_of[task])
+            if task in parent_tasks:
+                pooled_parent += list(parent_drawn_scores.get(task) or [])
+            self.log.info("canary escalation: %s parent %s node %s",
+                          task, format_mean(pooled_parent), format_mean(node_scores))
+            out[task] = (pooled_parent, node_scores)
+        return out
+
+    def _write_stage(self, name: str, body: str) -> None:
+        """One stage artifact under this pipeline's directory in the run dir."""
+        text = body if body.endswith("\n") else body + "\n"
+        (self.pipeline_log_dir / name).write_text(text)
+
+    def _write_gate_report(self, i: int, outcome, canary) -> None:
+        """``iter_<i>_gate.txt``: per task, the child and parent mean (pass count in
+        parentheses), the escalation notes (R51/R63) and the R66 re-run lines. Never stops the
+        gate."""
+        from .gate_units import format_mean, format_rate
+        try:
+            lines = [
+                f"mini_eval_job: {outcome.mini_eval_job_dir}",
+                f"canary_passed: {outcome.canary_passed}",
+                "metric: per-task mean score (R29); pass count in parentheses, reporting only",
+            ]
+            tasks = list(dict.fromkeys(list(self.claimed_tasks) + list(canary or [])))
+            rates = outcome.pass_rates_per_task or {}
+            for task in tasks:
+                child = rates.get(task)
+                child_mean = (outcome.partial_means_per_task or {}).get(task)
+                try:
+                    parent, parent_mean, source = self._parent_ksample_pass_rate(task)
+                    parent_scores = self._parent_ksample_scores(task)[0]
+                except Exception as exc:  # noqa: BLE001 — the report must still land
+                    parent, parent_mean, source = None, None, f"error {exc}"
+                    parent_scores = []
+                if task in self.claimed_tasks and task in (canary or []):
+                    role = "claimed+canary"
+                elif task in self.claimed_tasks:
+                    role = "claimed"
+                else:
+                    role = "canary"
+                note = (outcome.escalation_notes or {}).get(task)
+                if note:
+                    lines.append(f"{task} {note}")                        # R51
+                raw = (outcome.escalation_raw or {}).get(task)
+                if raw:                                                   # R63: raw before pooled
+                    lines.append(f"{task} escalated: raw child {format_mean(raw[0])} "
+                                 f"parent {format_mean(raw[1])}")
+                lines.append(
+                    f"{task} role={role} child {format_mean((outcome.scores_per_task or {}).get(task))} "
+                    f"parent {format_mean(parent_scores)} "
+                    f"child_mean={format_rate(child_mean)} parent_mean={format_rate(parent_mean)} "
+                    f"child_rate={format_rate(child)} parent_k_rate={format_rate(parent)} "
+                    f"source={source}"
+                )
+            lines += list(self.__dict__.get("_suspect_lines") or [])          # R66
+            self._write_stage(f"iter_{i}_gate.txt", "\n".join(lines))
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("gate record not written: %s", exc)
 
     def _qd_accept_as_specialist(self, outcome: "IterationOutcome") -> bool:
         """QD (DARWINX_GATE_QD_ARCHIVE): keep a variant that CRACKS a claimed task the
@@ -3334,6 +4467,8 @@ class SelfEvolvePipeline:
         outcome.pass_rates_per_task = dict(
             getattr(mini, "task_pass_rates", None) or mini.task_rewards
         )
+        if self.cfg.gate_basis == "task_mean":
+            self._attach_task_mean_scores(outcome, mini)
 
         # Sticky canary: any parent-solved-not-claimed task that mini-eval
         # showed broken in this iteration becomes a canary for every
@@ -3356,7 +4491,11 @@ class SelfEvolvePipeline:
         # margin is the FALLBACK noise-floor only — the reasoned GATE judges
         # regression from the fractional rates + sample counts + context. Legacy
         # binary path (gate off) keeps the strict rpt<1.0 behavior.
-        if _fractional_gate_on():
+        if self.cfg.gate_basis == "task_mean":
+            # R29: a canary fails when its child mean falls below the parent's k-sample
+            # mean minus the margin (with R66 re-runs, R51/R58/R63 escalation inside).
+            outcome.failed_canary_tasks = self._task_mean_failed_canaries(outcome, canary, i)
+        elif _fractional_gate_on():
             prt = outcome.pass_rates_per_task
             _floor = 1.0 - _regression_margin()
             outcome.failed_canary_tasks = [
@@ -3373,6 +4512,8 @@ class SelfEvolvePipeline:
         self._record_guard_veto(outcome.failed_canary_tasks)
         outcome.canary_passed = canary_passed
         outcome.mini_eval_net_gain = self._mini_eval_net_gain(outcome)
+        if self.cfg.gate_basis == "task_mean":
+            self._write_gate_report(i, outcome, canary)
         resolver_stats = self._resolver_mini_eval_stats(outcome)
 
         _gate_rejects = self.cfg.guard_enabled and not self._mini_eval_accepts(outcome)
@@ -5315,6 +6456,14 @@ class SelfEvolvePipeline:
 
         archived_job_dir = self._archive_final_eval_job_if_small(final.job_dir)
         final.job_dir = archived_job_dir
+        if self.cfg.gate_basis == "task_mean":
+            mean_score, _means = _mean_node_score(final, self.hooks.sample_scores)
+            if mean_score is not None:
+                # R29: the node score is the mean of per-task mean scores, not the pass rate.
+                final.pass_rate_score = final.score
+                final.score = mean_score
+                self.log.info("final node score (mean score) %.4f; pass-rate score %.4f "
+                              "(reporting)", final.score, final.pass_rate_score)
         # ── Surface genuine claimed-task wins into the finalized eval ──────
         # The deferred / subset_final panel does NOT re-run this node's claimed
         # tasks, so a real claimed-task win (recorded per-iteration in
@@ -5323,27 +6472,34 @@ class SelfEvolvePipeline:
         # (reads node.solved_tasks) -- collapsing every node's solved set to the
         # shared guard panel and starving recombination of complementarity.
         # Additive + guarded: only ADDS proven wins; a failure degrades to no-op.
-        try:
-            import json as _json
-            _cw = {}
-            for (_crj,) in self.conn.execute(
-                "SELECT claimed_rewards_json FROM iteration_outcomes WHERE pipeline_id = ?",
-                (self.pipeline_id,),
-            ):
-                for _t, _r in (_json.loads(_crj or "{}") or {}).items():
-                    if _r is not None and float(_r) >= 1.0:
-                        _cw[_t] = max(_cw.get(_t, 0.0), float(_r))
-            if _cw:
-                final.solved_tasks = sorted(set(final.solved_tasks) | set(_cw))
-                final.task_rewards = {**(final.task_rewards or {}), **_cw}
-                final.unsolved_tasks = [t for t in (final.unsolved_tasks or []) if t not in _cw]
-                self.log.info(
-                    "claimed-win propagation: surfaced %d claimed-task win(s) into "
-                    "finalized solved set: %s", len(_cw), sorted(_cw),
-                )
-        except Exception as _e:
-            self.log.warning("claimed-win propagation skipped: %s", _e)
+        if self.cfg.gate_basis == "task_mean":
+            # R9(a): only a claimed task the final eval did not measure takes its
+            # mini-eval win; a measured one keeps its final value.
+            self._propagate_claimed_wins(final)
+        else:
+            try:
+                import json as _json
+                _cw = {}
+                for (_crj,) in self.conn.execute(
+                    "SELECT claimed_rewards_json FROM iteration_outcomes WHERE pipeline_id = ?",
+                    (self.pipeline_id,),
+                ):
+                    for _t, _r in (_json.loads(_crj or "{}") or {}).items():
+                        if _r is not None and float(_r) >= 1.0:
+                            _cw[_t] = max(_cw.get(_t, 0.0), float(_r))
+                if _cw:
+                    final.solved_tasks = sorted(set(final.solved_tasks) | set(_cw))
+                    final.task_rewards = {**(final.task_rewards or {}), **_cw}
+                    final.unsolved_tasks = [t for t in (final.unsolved_tasks or []) if t not in _cw]
+                    self.log.info(
+                        "claimed-win propagation: surfaced %d claimed-task win(s) into "
+                        "finalized solved set: %s", len(_cw), sorted(_cw),
+                    )
+            except Exception as _e:
+                self.log.warning("claimed-win propagation skipped: %s", _e)
         parent_eval = self._search_eval(self.parent_node)
+        if self.cfg.gate_basis == "task_mean" and self.cfg.rerun_allzero_parent_min is not None:
+            self._final_suspected_infra(final, parent_eval)                    # R66
         # Per-task scores restricted to the claimed tasks — the most
         # decision-relevant slice for the next iteration's picker prompt
         # and for the visualizer's Overview pane.
@@ -5358,20 +6514,37 @@ class SelfEvolvePipeline:
         parent_solved = parent_eval.solved_tasks if parent_eval else self.parent_node.solved_tasks
         parent_failed = parent_eval.failed_tasks if parent_eval else self.parent_node.failed_tasks
         parent_score = parent_eval.score if parent_eval else self.parent_node.score
-        improved_tasks, regressed_tasks = tree.task_deltas(
-            parent_solved=parent_solved,
-            parent_unsolved=self._parent_unsolved_for_deltas(
+        if self.cfg.gate_basis == "task_mean":
+            # R9(b)/R37(1): claimed tasks by mean score (claim_rose), canary drops.
+            improved_tasks, regressed_tasks = self._claimed_task_deltas(
+                final=final, parent_eval=parent_eval, parent_solved=list(parent_solved or []),
+            )
+        else:
+            improved_tasks, regressed_tasks = tree.task_deltas(
                 parent_solved=parent_solved,
-                parent_unsolved=parent_failed,
-            ),
-            child_solved=child_solved,
-            child_unsolved=child_failed,
-        )
+                parent_unsolved=self._parent_unsolved_for_deltas(
+                    parent_solved=parent_solved,
+                    parent_unsolved=parent_failed,
+                ),
+                child_solved=child_solved,
+                child_unsolved=child_failed,
+            )
         improved = (
             parent_score is not None and
             final.score is not None and
             final.score > parent_score
         )
+        if self.cfg.final_keep_rule == "claimed":
+            # R33/R29: claimed means plus the canary floor decide; the score is stored only.
+            score_improved = improved
+            improved = self._claimed_passes_improved(
+                final=final, parent_eval=parent_eval, parent_solved=list(parent_solved or []),
+            )
+            self.log.info(
+                "final decision: improved=%s (score %s -> %s, score_improved=%s, "
+                "not used for the decision)",
+                improved, parent_score, final.score, score_improved,
+            )
         node_eval = self._persist_node_eval_result(
             node_id=self.child_node.id,
             eval_kind="subset_final",
@@ -5389,6 +6562,7 @@ class SelfEvolvePipeline:
                 "panel_size": len(final_tasks or []),
                 "fixed_panel": _fixed_eval_panel(),
             },
+            deltas=(improved_tasks, regressed_tasks) if self.cfg.gate_basis == "task_mean" else None,
         )
         # ─── Dynamic-equivalence EXTEND half of the contract ─────────────
         # A child is a real win only if it solves >=1 task the parent did

@@ -70,3 +70,44 @@ def test_no_darwinx_env_leaks_out_of_a_case() -> None:
                                 .read_text()))
     after = {k: v for k, v in os.environ.items() if k.startswith("DARWINX_")}
     assert before == after
+
+
+def test_stub_tables_are_spelled_out() -> None:
+    """Every seam's stub/spy allowance, literally: a stub added later shows up in this diff."""
+    assert harness._STUBBED == (
+        "worktree.head_sha", "worktree.commits_since", "worktree.diff_against",
+        "worktree.reset_to", "meta_agent.run",
+        "_render_analyze_prompt", "_render_implement_prompt", "_render_review_prompt",
+        "_save_prompt", "_effort_append", "_persist_iteration_outcome", "_iteration_input_logs",
+        "_read_test_outputs", "_archive_mini_eval_result", "_heartbeat_during_eval",
+        "_run_mini_eval_screened", "tree.append_commits", "tree.get_node",
+    )
+    assert harness._STUBBED_FINALIZE == (
+        "tree.update_pipeline", "tree.heartbeat", "tree.update_node",
+        "tree.copy_latest_node_eval", "tree.upsert_node_eval", "tree.get_node",
+        "worktree.head_sha", "worktree.reset_to",
+        "_run_full", "eval_runner.run_full_avg_k", "eval_runner.run_subset",
+        "_archive_final_eval_job_if_small", "_heartbeat_during_eval", "_push_child_branch",
+        "_mark_done", "_record_experiences_from_eval", "_auto_report",
+    )
+    assert harness._SPIED_RUN_ITERATION == ("_mixture_floor_allows",)
+    assert harness._STUBBED_REASONED_VERDICT == ("reasoned_verdict.decide",)
+    assert harness._STUBBED_MINI_EVAL_SCREENED == ("_run_mini_eval",)
+    assert harness._SPIED_ACQUIRE_CLAIMS == ("pool.pick_and_claim",)
+
+
+def test_a_seam_that_patches_outside_its_table_fails() -> None:
+    import types
+
+    patch = harness.Patcher()
+    mod = types.ModuleType("evolve.worktree")
+    mod.head_sha = lambda: None
+    obj = types.SimpleNamespace(_run_full=None, _extra=None)
+    patch.set(mod, "head_sha", None)
+    patch.set(obj, "_run_full", None)
+    assert patch.names == ["worktree.head_sha", "_run_full"]
+    patch.check("finalize", harness._STUBBED_FINALIZE)
+    patch.set(obj, "_extra", None)
+    with pytest.raises(AssertionError, match=r"\['_extra'\]"):
+        patch.check("finalize", harness._STUBBED_FINALIZE)
+    patch.undo()

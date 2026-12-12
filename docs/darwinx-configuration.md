@@ -315,7 +315,8 @@ require `gate_basis: task_mean`; `escalate_claimed` requires
 | `gate_basis` | `"legacy"` \| `"task_mean"` | `legacy` | canary fails on reward < 1.0 (or rate < 1 - `regression_margin` with `fractional_gate`); the iteration is kept when no canary fails | `task_mean` |
 | `final_keep_rule` | `"score"` \| `"claimed"` | `score` | a node is improved when its final score is strictly above the parent's | `claimed` |
 | `gate_tolerance` | `"fixed"` \| `"parent_sd"` | `fixed` | no claimed-task tolerance (read only under `task_mean`) | per campaign (`parent_sd` in some) |
-| `canary_escalate_k` | int \| None | None | no per-canary redraw (`gate_escalate_k` keeps its meaning: borderline re-run at that k) | 3 |
+| `canary_escalate_k` | int \| None | None | no per-canary redraw (`gate_escalate_k` keeps its meaning: borderline re-run at that k). Under `task_mean`, `_run_mini_eval_screened` returns `_redraw_ambiguous_claimed`: MAIN's whole-set borderline re-run (score 0.34-0.67) is replaced by a per-task redraw, at `gate_escalate_k`, of the claimed tasks whose screen pass rate is exactly 1/3 or 2/3 | 3 |
+| `gate_escalate_k` | int \| None | None/0 (existing field) | no re-run. Set above the screen k: legacy re-runs the whole mini-eval set at that k when its score is borderline (0.34-0.67); `task_mean` instead redraws, alone at that k, each claimed task whose screen pass rate is exactly 1/3 or 2/3 (canaries and clear rates stay on the screen) | 3 (5 in some campaigns) |
 | `escalate_claimed` | bool | false | claimed tasks are not redrawn | true |
 | `rerun_allzero_parent_min` | float \| None | None | an all-zero child sample is not re-run | 0.8 |
 | `claim_active_failing_only` | bool | false | `priority_tasks` only reorders the claim pool | true |
