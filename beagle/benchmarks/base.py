@@ -291,6 +291,115 @@ class Grader(ABC):
         raise NotImplementedError
 
 
+@dataclass(frozen=True)
+class LintViolation:
+    """One edit-lint finding on a proposer diff. Same fields as DarwinX's Layer-2 scan result
+    (``evolve.generalization.Violation``)."""
+
+    kind: str
+    pattern: str
+    file: str | None = None
+    line: str = ""
+
+
+def _trial_task(task_name: str, trial_name: str) -> str:
+    """Task id of a harbor trial: ``<owner>/<task>`` -> ``<task>``, else ``<task>__<rand>`` -> ``<task>``
+    (the rule DarwinX's beagle bridge applies when it reads the same files)."""
+    if task_name:
+        return task_name.rsplit("/", 1)[-1]
+    return trial_name.rsplit("__", 1)[0] if "__" in trial_name else trial_name
+
+
+def _sample_from_result_json(path: Path) -> tuple[str, float] | None:
+    """``(task, reward)`` of one per-trial ``result.json``, or None when it holds no graded reward.
+
+    Two shapes: a harbor trial (``task_name`` / ``trial_name`` / ``verifier_result.rewards.reward``;
+    a trial with ``exception_info`` or without a rewards block never reached grading), and beagle's
+    own TaskResult record (``task_id`` / ``reward``).
+    """
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict):
+        return None
+    if "trial_name" in d or "verifier_result" in d:
+        task = _trial_task(str(d.get("task_name") or ""), str(d.get("trial_name") or ""))
+        rewards = (d.get("verifier_result") or {}).get("rewards")
+        if not task or d.get("exception_info") or not isinstance(rewards, dict):
+            return None
+        reward = rewards.get("reward")
+    else:
+        r = read_result_json(path)
+        if r is None:
+            return None
+        task, reward = r.task_id, r.reward
+    try:
+        return (task, float(reward)) if task and reward is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+class EvolveHooks:
+    """Benchmark-specific seams the evolution loop may call. Every default is a no-op or identity.
+
+    A benchmark that needs one overrides it in a subclass and returns that subclass from
+    :meth:`Benchmark.evolve_hooks`. With the defaults, DarwinX behaves as if the hook did not exist.
+    """
+
+    def edit_lint(self, diff_text: str, claimed_instructions: dict[str, str]) -> list[LintViolation]:
+        """Benchmark-side lint of a proposer diff (OSWorld-V2 plugin: ``edit_lint.lint_diff``)."""
+        return []
+
+    def lint_rules_text(self, parent_tree: str | Path) -> str:
+        """The lint rules as proposer prompt text (OSWorld-V2 plugin: ``edit_lint.lint_rules_block``)."""
+        return ""
+
+    def related_apps(self, task_id: str) -> list[str]:
+        """Apps or skill areas a task touches (OSWorld-V2 plugin: ``edit_lint.related_apps``)."""
+        return []
+
+    def classify_infra(self, sample_dir: str | Path) -> str | None:
+        """The void-grade infra kind of a sample (an infra failure that makes the sample not
+        count), or None. Never a display-only signal: those go on the ``signals`` of the
+        ``sample_scores(samples=True)`` rows. OSWorld-V2 plugin: ``zero_table.infra_pattern``."""
+        return None
+
+    def sample_scores(self, job_dir: str | Path) -> dict[str, list[float]]:
+        """Per-task sample rewards of one eval job (OSWorld-V2 plugin: ``result.txt`` per episode).
+
+        Generic default: every per-trial ``result.json`` under ``job_dir``, grouped by task in path
+        order. Reads harbor's trial shape (what harbor/pier jobs write, e.g. Terminal-Bench and
+        SWE-bench Verified runs) and beagle's TaskResult shape (:func:`write_result_json`, written
+        by per-task harnesses such as swe_bench_verified). A trial that never reached grading is
+        skipped.
+        """
+        out: dict[str, list[float]] = {}
+        for path in sorted(Path(job_dir).rglob("result.json")):
+            got = _sample_from_result_json(path)
+            if got is not None:
+                out.setdefault(got[0], []).append(got[1])
+        return out
+
+    def tasks_report(self, **ctx: Any) -> dict:
+        """Per-task facts for the proposer's report (OSWorld-V2 plugin: ``tasks_report.build``)."""
+        return {}
+
+    def proposer_traces(self, block: str, **ctx: Any) -> str:
+        """Extra trace text for one prompt block: ``teacher``, ``failing``, ``self_contrast``,
+        ``repair`` or ``trace_stats`` (OSWorld-V2 plugin: ``edit_lint.render_skill_teacher_block``,
+        ``assemble_failing_traces``, ``assemble_self_contrast``, ``render_trace_stats``)."""
+        return ""
+
+    def env_gate(self, repo_root: str | Path, patch_dir: str | Path) -> str | None:
+        """Why an env-lane patch is refused, or None (OSWorld-V2 plugin: ``env_apply.apply_env_patches``)."""
+        return None
+
+    def base_task_id(self, task_id: str) -> str:
+        """The task a sample or variant id belongs to (OSWorld-V2 plugin: ``seen.base_task``)."""
+        return task_id
+
+
 class Benchmark(ABC):
     """The per-benchmark integration object registered in the benchmark factory.
 
@@ -350,6 +459,10 @@ class Benchmark(ABC):
         SWE-bench's ``hints_text`` is the one instance in the tree; every other benchmark leaves
         this ``None``. Same contract as :meth:`additional_info_pre` — data only, never framing."""
         return None
+
+    def evolve_hooks(self) -> EvolveHooks:
+        """The seams DarwinX may call for this benchmark. Default: :class:`EvolveHooks` (all no-op)."""
+        return EvolveHooks()
 
     def load_tasks(self, spec: BenchmarkSpec) -> Iterator[tuple[Task, TaskContext]]:
         """Stream normalized tasks (from :meth:`source`), assembling each one's agent-facing
@@ -456,6 +569,8 @@ __all__ = [
     "BenchmarkHarness",
     "Grader",
     "Benchmark",
+    "EvolveHooks",
+    "LintViolation",
     "write_rollout_artifacts",
     "write_result_json",
     "read_result_json",
