@@ -322,3 +322,18 @@ class LineageFiles:
         if appended:
             body["appended"] = list(appended)
         return json.dumps(body, indent=2, sort_keys=True) + "\n"
+
+    # ── PROVENANCE.json (skill disclosure) ──────────────────────────────────────
+
+    def provenance_rel(self, skill_rel: str) -> str | None:
+        """The PROVENANCE.json sidecar beside a skill file; None when that is not bookkeeping
+        (outside the root)."""
+        parent = str(skill_rel or "").strip().lstrip("/").rsplit("/", 1)
+        rel = f"{parent[0]}/{PROVENANCE_NAME}" if len(parent) == 2 else PROVENANCE_NAME
+        return rel if self.is_bookkeeping(rel) else None
+
+    @staticmethod
+    def dumps_provenance(records: Iterable[tuple[str, str]]) -> str:
+        """``{"traces": [{"task", "path"}, ...]}``: the traces a skill node was given."""
+        return json.dumps({"traces": [{"task": task, "path": path} for task, path in records]},
+                          indent=2) + "\n"

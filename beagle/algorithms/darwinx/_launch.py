@@ -635,6 +635,32 @@ def check_baseline_from(cfg: Any, run_config: Any, source: Any, *, log=print, ho
         log(f"[darwinx] {line}")
 
 
+def check_lane_templates(cfg: Any) -> None:
+    """Refuse the launch, before anything starts, when a lane that can be drawn has no template
+    in ``prompt_dir``: ``env_implement.md`` when ``env_rate`` > 0 (env nodes), ``code_implement.md``
+    when ``skill_rate`` <= 0 with no env lane (every node is a code node; the pipeline's
+    ``_is_code_node``). Core ships neither template. A no-op with both rates unset."""
+    def rate(name: str) -> float | None:
+        val = getattr(cfg, name, None)
+        return None if val is None else min(1.0, max(0.0, float(val)))
+
+    skill, env = rate("skill_rate"), rate("env_rate")
+    needed = []
+    if env is not None and env > 0.0:
+        needed.append(("env", "env_implement.md"))
+    if skill is not None and skill <= 0.0 and not (env or 0.0) > 0.0:
+        needed.append(("code", "code_implement.md"))
+    if not needed:
+        return
+    prompt_dir = getattr(cfg, "prompt_dir", None)
+    base = Path(prompt_dir).expanduser() if prompt_dir else None
+    missing = [(lane, name) for lane, name in needed if base is None or not (base / name).is_file()]
+    if missing:
+        raise ValueError("lane template missing from prompt_dir "
+                         f"({prompt_dir or 'unset'}): "
+                         + "; ".join(f"{name} for the {lane} lane" for lane, name in missing))
+
+
 # --- read the winner back ----------------------------------------------------
 
 def _loads(js: str | None) -> list:
@@ -677,6 +703,6 @@ __all__ = [
     "prepare_import_path", "ensure_canonical_clone", "prepare_worktree_env", "prepare_runtime_env",
     "prepare_task_subset_env",
     "prepare_git_auth", "align_git_origin", "emit_campaign_config", "build_pipeline_config",
-    "run_campaign", "read_best", "check_baseline_from",
+    "run_campaign", "read_best", "check_baseline_from", "check_lane_templates",
     "agentconfig_dict", "EVOLVER_SPEC_KEY",
 ]

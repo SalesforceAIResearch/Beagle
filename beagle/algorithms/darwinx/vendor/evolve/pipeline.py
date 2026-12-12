@@ -183,6 +183,17 @@ def _progress_signal_on() -> bool:
     }
 
 
+def _diff_paths(diff_text: str) -> list[str]:
+    """Every path a unified diff names (``+++ b/`` and ``--- a/`` lines)."""
+    paths: list[str] = []
+    for raw in diff_text.splitlines():
+        if raw.startswith(("+++ b/", "--- a/")):
+            path = raw[6:]
+            if path and path != "/dev/null":
+                paths.append(path)
+    return paths
+
+
 def _additive_scope_on() -> bool:
     """Additive-scope constraint (DARWINX_GATE_ADDITIVE_SCOPE=1).
 
@@ -1244,6 +1255,12 @@ class SelfEvolvePipeline:
                 f"gate_basis: task_mean needs the benchmark's EvolveHooks.sample_scores, "
                 f"but the benchmark is unresolved: {hooks_unresolved}"
             )
+        if (cfg.env_rate is not None and float(cfg.env_rate) > 0.0
+                and self.hooks.lane_scope("env") is None):
+            raise ValueError(
+                "env_rate > 0 needs the benchmark's EvolveHooks.lane_scope('env') (the env lane's "
+                "scope and repro tree), but the benchmark gives none"
+            )
         # The supervisor pre-claims tasks against a specific pipeline_id, then
         # spawns the worker with `--pipeline-id <id>`. Honor that override so
         # the worker's claim-table reads see the supervisor's pre-claimed rows
@@ -1836,6 +1853,11 @@ class SelfEvolvePipeline:
         metadata = dict(metadata or {})
         metadata.setdefault("panel_digest", _panel_digest(panel))
         metadata.setdefault("panel_size", len(panel))
+        if self.cfg.lineage_history:
+            try:
+                metadata["campaign_record"] = self._campaign_record()
+            except Exception as exc:  # noqa: BLE001 — bookkeeping must never lose the eval row
+                self.log.warning("campaign record failed: %s", exc)
         if self.cfg.gate_basis == "task_mean":
             result = dataclasses.replace(result, score=self._task_mean_eval_score(result, metadata))
         return tree.upsert_node_eval(
@@ -2611,6 +2633,8 @@ class SelfEvolvePipeline:
             "parent score: %.4f (%d failing tasks recorded)",
             root_score, len(result_for_pool.failed_task_names),
         )
+        if self.cfg.lineage_history:
+            self._stamp_campaign_record()
         # If this parent is a root (parent_id IS NULL), refresh its works.md
         # with the final baseline summary now that we have a real score +
         # failing-tasks list. Non-root parents have iteration-driven
@@ -3773,8 +3797,11 @@ class SelfEvolvePipeline:
         return {str(t): [float(v) for v in vals] for t, vals in got.items() if vals}
 
     def _task_mean_accepts(self, outcome: IterationOutcome) -> bool:
-        """The task_mean Layer-3 decision for a non-resolver node: a code-lane node takes the
-        code gate; otherwise the reasoned verdict when it is on, else the skill gate."""
+        """The task_mean Layer-3 decision for a non-resolver node: an env-lane node takes the
+        env gate, a code-lane node the code gate; otherwise the reasoned verdict when it is on,
+        else the skill gate."""
+        if self._is_env_node():
+            return self._env_gate_accepts(outcome)
         if self._is_code_node():
             return self._code_gate_accepts(outcome)
         rv = self._reasoned_verdict_decision(outcome)
@@ -3782,10 +3809,101 @@ class SelfEvolvePipeline:
             return rv
         return self._skill_gate_accepts(outcome)
 
+    # ── Lanes (skill_rate / env_rate): skill, code and env nodes ─────────────────────────
+    # With both rates unset (the default) every node is a skill node: MAIN's single lane.
+
+    def _env_rate(self) -> float:
+        """Fraction of nodes drawn as env nodes (``env_rate``); unset = 0."""
+        try:
+            return min(1.0, max(0.0, float(self.cfg.env_rate or 0.0)))
+        except (TypeError, ValueError):
+            return 0.0
+
     def _is_code_node(self) -> bool:
-        """Whether this node is in the code lane. Lane selection is not configured yet, so
-        every node takes the skill gate (the same rule, labelled ``skill``)."""
-        return False
+        """Whether this node is in the code lane: ``skill_rate`` 0 with no env lane.
+        ``skill_rate`` unset (the default) never draws one."""
+        if self.cfg.skill_rate is None:
+            return False
+        cached = self.__dict__.get("_code_node")
+        if cached is not None:
+            return cached
+        skill = self.cfg.skill_rate
+        decided = skill is not None and float(skill) <= 0.0 and self._env_rate() <= 0.0
+        self._code_node = decided
+        if decided:
+            self._record_variant_kind("code")
+            self.log.info("CODE node: edits the code lane's scope only (skill_rate=0)")
+        return decided
+
+    def _is_env_node(self) -> bool:
+        """Whether this node is in the env lane, drawn from a hash of the pipeline id at
+        ``env_rate`` (1 draws every node). ``env_rate`` unset (the default) never draws one."""
+        if not self.cfg.env_rate:
+            return False
+        cached = self.__dict__.get("_env_node")
+        if cached is not None:
+            return cached
+        decided = False
+        try:
+            rate = self._env_rate()
+            if rate >= 1.0:
+                decided = True
+            elif rate > 0.0:
+                import hashlib
+                digest = hashlib.sha1(f"env:{self.pipeline_id}".encode()).digest()
+                decided = int.from_bytes(digest[:4], "big") / 0xFFFFFFFF < rate
+        except Exception as exc:  # noqa: BLE001
+            self.log.debug("env lottery skipped (%s); treating as a skill node", exc)
+            decided = False
+        self._env_node = decided
+        if decided:
+            self._record_variant_kind("env")
+            self.log.info("ENV node: edits the env lane's scope only (rate=%.2f, target=%s)",
+                          self._env_rate(), self.cfg.env_target or "")
+        return decided
+
+    def _is_lane_node(self) -> bool:
+        """An env or code node: no skill-node evidence, its own template, scope and gate."""
+        return self._is_env_node() or self._is_code_node()
+
+    def _lane_scope(self, lane: str) -> dict:
+        """``hooks.lane_scope(lane)`` normalised: ``allow`` / ``deny`` path prefixes (with a
+        trailing slash), ``tree`` and ``python`` ("" = this interpreter); {} when the benchmark
+        gives none or the hook fails."""
+        try:
+            got = self.hooks.lane_scope(lane) or {}
+        except Exception as exc:  # noqa: BLE001 — a hook must never break the iteration
+            self.log.warning("lane_scope(%s) failed: %s", lane, exc)
+            return {}
+        if not isinstance(got, dict):
+            return {}
+
+        def prefixes(key: str) -> list[str]:
+            return [str(p).strip().strip("/") + "/" for p in (got.get(key) or []) if str(p).strip("/ ")]
+
+        out = {"allow": prefixes("allow"), "deny": prefixes("deny"),
+               "tree": str(got.get("tree") or "").strip().strip("/"),
+               "python": str(got.get("python") or "").strip()}
+        return out if out["allow"] else {}
+
+    def _lane_scope_violations(self, diff_text: str) -> list[str]:
+        """Layer 2 for a lane node: every changed path must sit under the lane's ``allow``
+        prefixes and outside its ``deny`` prefixes. The lineage bookkeeping files (R37(5)) are
+        exempt. No scope from the benchmark: nothing to check."""
+        lane = "env" if self._is_env_node() else "code"
+        scope = self._lane_scope(lane)
+        if not scope:
+            return []
+        lf = self._lineage_files()
+        out: list[str] = []
+        for path in dict.fromkeys(_diff_paths(diff_text or "")):
+            if lf.is_bookkeeping(path):
+                continue
+            if not any(path.startswith(a) for a in scope["allow"]):
+                out.append(f"{lane}-scope: {path} is outside {', '.join(scope['allow'])}")
+            elif any(path.startswith(d) for d in scope["deny"]):
+                out.append(f"{lane}-scope: {path} is inside {', '.join(scope['deny'])}")
+        return out
 
     def _gate_tolerance(self) -> str:
         """R42: ``fixed`` (0.05 claimed / regression margin canary) or ``parent_sd``."""
@@ -3876,6 +3994,226 @@ class SelfEvolvePipeline:
         verdict = self._claimed_mean_verdict(outcome, "skill")
         self._skill_gate_detail = verdict
         return verdict == "keep"
+
+    def _env_gate_accepts(self, outcome: IterationOutcome) -> bool:
+        """Env node: the canaries hold, and every env repro test passes on the node's env
+        patches where it fails or hangs on the parent's. The fault counts are a report only."""
+        self._env_gate_error = None
+        if not outcome.canary_passed:
+            self.log.info("env gate: canary did not hold %s", outcome.failed_canary_tasks)
+            return False
+        tasks = self._env_theme_tasks()
+        child = self._fault_count(getattr(outcome, "mini_eval_job_dir", None), tasks)
+        parent, source = self._parent_fault_count(tasks)
+        self.log.info("env report infra+variance child=%s parent=%s source=%s (not a gate)",
+                      child, parent, source)
+        return self._env_repro_holds()
+
+    def _env_theme_tasks(self) -> list[str]:
+        return [str(task) for task in (self.cfg.subset_tasks or [])]
+
+    def _fault_count(self, job_dir, tasks: list[str]) -> int | None:
+        """Void (infra) samples plus tasks whose sample scores are not all equal, from
+        ``hooks.sample_scores(samples=True)``; None without at least two samples of a task."""
+        if not job_dir or not Path(job_dir).is_dir():
+            return None
+        try:
+            rows = self.hooks.sample_scores(job_dir, samples=True) or {}
+        except Exception as exc:  # noqa: BLE001 — a report must never break the gate
+            self.log.warning("sample_scores(%s) failed: %s", job_dir, exc)
+            return None
+        wanted = {self._base_task(t) for t in tasks}
+        infra, vary, most = 0, 0, 0
+        for task, samples in rows.items():
+            if wanted and self._base_task(task) not in wanted:
+                continue
+            samples = [r for r in samples if isinstance(r, dict)]
+            most = max(most, len(samples))
+            infra += sum(1 for r in samples if r.get("void"))
+            scores = {round(float(r.get("score") or 0.0), 4) for r in samples if not r.get("void")}
+            vary += int(len(scores) > 1)
+        return None if most < 2 else infra + vary
+
+    def _parent_fault_count(self, tasks: list[str]) -> tuple[int | None, str]:
+        """``_fault_count`` of the nearest ancestor with a readable eval job."""
+        node = self.parent_node
+        seen: set[str] = set()
+        while node is not None and node.id not in seen:
+            seen.add(node.id)
+            jobs: list[str] = []
+            if getattr(node, "job_log_path", None):
+                jobs.append(str(node.job_log_path))
+            try:
+                rows = self.conn.execute(
+                    "SELECT job_log_path FROM node_evals WHERE node_id = ? AND job_log_path IS NOT NULL",
+                    (node.id,),
+                ).fetchall()
+                jobs.extend(str(row[0]) for row in rows if row[0])
+            except Exception as exc:  # noqa: BLE001 — a report must never break the gate
+                self.log.debug("node_evals lookup for %s failed: %s", node.id, exc)
+            for job in jobs:
+                count = self._fault_count(job, tasks)
+                if count is not None:
+                    return count, job
+            if not node.parent_id:
+                break
+            node = tree.get_node(self.conn, node.parent_id)
+        return None, ""
+
+    def _note_gate_error(self, message: str) -> bool:
+        self._env_gate_error = message
+        self.log.info("%s", message)
+        return False
+
+    def _apply_env_patches(self, repo_root: Path, patch_dir: Path) -> bool:
+        """Apply ``patch_dir``'s env patches to ``repo_root`` through ``hooks.env_gate``; a
+        refusal (or a hook error) is a gate error."""
+        try:
+            refused = self.hooks.env_gate(repo_root, patch_dir)
+        except Exception as exc:  # noqa: BLE001
+            refused = f"{type(exc).__name__}: {exc}"
+        if refused:
+            return self._note_gate_error(f"env gate error: {refused}")
+        return True
+
+    def _run_repro(self, python: str, test: Path, tree_dir: Path, timeout_s: int) -> int:
+        """Run one env repro test against one tree. 124 = still running at the cap."""
+        try:
+            proc = subprocess.run([python, str(test), str(tree_dir)], timeout=timeout_s,
+                                  capture_output=True, text=True, check=False)
+        except subprocess.TimeoutExpired:
+            return 124
+        return int(proc.returncode)
+
+    def _copy_tree(self, src_root: Path, dest_root: Path, name: str) -> bool:
+        src = src_root / name
+        if not name or not src.is_dir():
+            return False
+        dest = dest_root / name
+        if dest.exists():
+            shutil.rmtree(dest)
+        shutil.copytree(src, dest)
+        return True
+
+    def _env_repro_holds(self) -> bool:
+        """Each ``<env dir>/test_*.py`` fails (exit 1) or hangs on the parent's tree with the
+        parent's env patches and exits 0 on it with the node's. The env dir is the first
+        ``allow`` prefix of ``hooks.lane_scope("env")``, the tree its ``tree``, and the tests run
+        under its ``python`` (default: this interpreter). Any other exit, or a missing piece, is a
+        gate error, not a reproduction."""
+        if self.worktree is None or self.parent_node is None:
+            return self._note_gate_error("env gate error: no worktree or parent")
+        scope = self._lane_scope("env")
+        if not scope or not scope["tree"]:
+            return self._note_gate_error("env gate error: the benchmark gives no env lane scope")
+        env_dir = scope["allow"][0].rstrip("/")
+        monet = Path(self.worktree.monet_dir)
+        tests = sorted(monet.glob(f"{env_dir}/test_*.py"))
+        if not tests:
+            return self._note_gate_error(f"env gate error: no {env_dir}/test_*.py")
+        parent_sha = self.parent_node.commit_sha or ""
+        if not parent_sha:
+            return self._note_gate_error("env gate error: parent commit missing")
+        python = scope.get("python") or sys.executable
+        name = scope["tree"]
+        import tempfile
+        scratch = Path(tempfile.mkdtemp(prefix="env-parent-"))
+        parent_tree = Path(tempfile.mkdtemp(prefix="env-parent-tree-"))
+        node_tree = Path(tempfile.mkdtemp(prefix="env-node-tree-"))
+        try:
+            added = subprocess.run(["git", "worktree", "add", "--detach", str(scratch), parent_sha],
+                                   cwd=str(monet), capture_output=True, text=True, check=False)
+            if added.returncode != 0:
+                return self._note_gate_error(
+                    "env gate error: parent worktree failed " + (added.stderr or "")[:200])
+            if not (self._copy_tree(scratch, parent_tree, name)
+                    and self._copy_tree(scratch, node_tree, name)):
+                return self._note_gate_error(f"env gate error: {name}/ missing at the parent")
+            if not self._apply_env_patches(parent_tree, scratch / env_dir):
+                return False
+            if not self._apply_env_patches(node_tree, monet / env_dir):
+                return False
+            for test in tests:
+                parent_code = self._run_repro(python, test, parent_tree / name, 60)
+                self.log.info("env repro parent %s exit=%s", test.name, parent_code)
+                if parent_code not in (1, 124):
+                    return self._note_gate_error(
+                        f"env gate error: parent exit {parent_code} is not a reproduction")
+                node_code = self._run_repro(python, test, node_tree / name, 60)
+                self.log.info("env repro node %s exit=%s", test.name, node_code)
+                if node_code != 0:
+                    if node_code not in (1, 124):
+                        return self._note_gate_error(f"env gate error: node exit {node_code}")
+                    return False
+            return True
+        finally:
+            subprocess.run(["git", "worktree", "remove", "--force", str(scratch)],
+                           cwd=str(monet), capture_output=True, text=True, check=False)
+            shutil.rmtree(scratch, ignore_errors=True)
+            shutil.rmtree(parent_tree, ignore_errors=True)
+            shutil.rmtree(node_tree, ignore_errors=True)
+
+    def _prior_lane_attempts(self) -> str:
+        """Verdicts already recorded on this lane's nodes in this campaign: the reasoned verdict
+        in the node's notes, else an iteration reason that says NO-GO. "" for a skill node."""
+        if self._is_env_node():
+            wanted = "env"
+        elif self._is_code_node():
+            wanted = "code"
+        else:
+            return ""
+        lines: list[str] = []
+        for nid, kind in self._variant_kinds().items():
+            if kind != wanted:
+                continue
+            verdict = ""
+            try:
+                row = self.conn.execute("SELECT notes FROM nodes WHERE campaign = ? AND id = ?",
+                                        (self.cfg.campaign, nid)).fetchone()
+            except Exception:  # noqa: BLE001 — no notes column (MAIN's schema)
+                row = None
+            if row is not None:
+                try:
+                    notes = json.loads(row[0] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    notes = {}
+                if isinstance(notes, dict) and notes.get("excluded_from_selection"):
+                    continue
+                if isinstance(notes, dict):
+                    verdict = str(notes.get("reasoned_verdict") or "").strip()
+            if not verdict:
+                try:
+                    reason = self.conn.execute(
+                        "SELECT reason FROM iteration_outcomes WHERE campaign = ? AND node_id = ? "
+                        "AND reason LIKE '%NO-GO%' ORDER BY iteration", (self.cfg.campaign, nid),
+                    ).fetchone()
+                except Exception:  # noqa: BLE001
+                    reason = None
+                if reason is not None:
+                    verdict = str(reason[0] or "").strip()
+            if verdict:
+                lines.append(f"- {nid}\n{verdict}")
+        return "\n\n".join(lines) if lines else "(none)"
+
+    def _lane_template(self) -> str:
+        """env_implement.md / code_implement.md for a lane node (analyze and implement alike).
+        Core ships neither: they come from ``prompt_dir`` (or DARWINX_GATE_PROMPT_DIR)."""
+        name = "env_implement.md" if self._is_env_node() else "code_implement.md"
+        if not self._template_path(name).is_file():
+            raise FileNotFoundError(
+                f"{name}: a {name.split('_')[0]} lane node needs this template in prompt_dir")
+        return name
+
+    def _lane_context(self, ctx: dict) -> dict:
+        """The lane templates' slots, added only for a lane node."""
+        return {**ctx,
+                "env_target": self.cfg.env_target or "",
+                "env_target_doc": self.cfg.env_target_doc or "",
+                "env_dossier": "",
+                "code_theme": self.cfg.code_theme or "",
+                "code_trace": self.cfg.code_trace or "",
+                "prior_attempts": self._prior_lane_attempts(),
+                "plan_text": ctx.get("plan_text", "")}
 
     def _task_mean_failed_canaries(self, outcome: IterationOutcome, canary: list[str],
                                    i: int) -> list[str]:
@@ -4265,7 +4603,7 @@ class SelfEvolvePipeline:
         Without a claim_rose task the verdict cannot become keep, so nothing is drawn.
         task -> parent scores."""
         extra = self._canary_escalate_k()
-        if extra <= 0:
+        if extra <= 0 or self._is_env_node():
             return {}
         from .gate_units import (
             claim_rose,
@@ -4698,7 +5036,7 @@ class SelfEvolvePipeline:
             )
             return outcome
         if self._hook_on("related_apps"):
-            gap = [] if self.__dict__.get("_skill_implement_sent_back") or self._is_code_node() \
+            gap = [] if self.__dict__.get("_skill_implement_sent_back") or self._is_lane_node() \
                 else self._skill_coverage_gap()
             if gap:                                     # R10: one send-back (related_apps hook only)
                 self._skill_implement_sent_back = True
@@ -4749,6 +5087,8 @@ class SelfEvolvePipeline:
         )
 
         # Did the agent commit anything?
+        if self.cfg.lineage_history and not self._is_lane_node():
+            self._write_skill_disclosure(pre_iter_sha)                # PROVENANCE.json sidecars
         if self._lineage_files_on():
             if worktree.commits_since(self.worktree.monet_dir, pre_iter_sha):
                 self._write_seen(pre_iter_sha)                        # R25: commits SEEN/HELDOUT
@@ -4785,7 +5125,10 @@ class SelfEvolvePipeline:
                 diff_text,
                 claimed_tasks=self.claimed_tasks,
                 test_outputs=test_outputs,
+                task_id_match=self.cfg.task_id_match,
             )
+            if self._is_lane_node():
+                violations = violations + self._lane_scope_violations(diff_text or "")
             # Additive-scope constraint: reject destructive (non-additive) diffs
             # that rewrite the shared core, so the iteration reverts and the next
             # one is steered toward additive, isolated changes (see
@@ -4844,6 +5187,8 @@ class SelfEvolvePipeline:
                     outcome, stage="guard", outcome_name="reverted_layer2",
                     reverted_shas=new_shas,
                 )
+                if self.cfg.lineage_history:
+                    self._stamp_campaign_record()
                 return outcome
 
         # ─── Mini-eval (Layer 3 canary) ────────────────────────────
@@ -4942,6 +5287,17 @@ class SelfEvolvePipeline:
         resolver_stats = self._resolver_mini_eval_stats(outcome)
 
         _gate_rejects = self.cfg.guard_enabled and not self._mini_eval_accepts(outcome)
+        if self.cfg.env_rate and _gate_rejects and self.__dict__.get("_env_gate_error"):
+            # Env node whose repro could not run: keep the commit, leave the node unevaluated.
+            self._gate_error = self._env_gate_error
+            self._gate_error_shas = list(new_shas)
+            outcome.reverted = False
+            outcome.reason = self._env_gate_error
+            self.log.info("%s; commit preserved %s", outcome.reason, new_shas[:1])
+            self._persist_iteration_outcome(
+                outcome, stage="mini_eval", outcome_name="gate_error", reverted_shas=[],
+            )
+            return outcome
         if _gate_rejects and not self._qd_accept_as_specialist(outcome):
             worktree.reset_to(self.worktree.monet_dir, pre_iter_sha)
             outcome.reverted = True
@@ -5812,6 +6168,9 @@ class SelfEvolvePipeline:
         """
         if getattr(self, "_consolidate_node", None) is not None:
             return self._consolidate_node
+        if getattr(self, "cfg", None) is not None and self._is_lane_node():   # lanes: never
+            self._consolidate_node = False
+            return False
         decided = False
         try:
             if _consolidate_enabled():
@@ -5899,6 +6258,9 @@ class SelfEvolvePipeline:
         """
         if self._prune_node is not None:
             return self._prune_node
+        if getattr(self, "cfg", None) is not None and self._is_lane_node():   # lanes: never
+            self._prune_node = False
+            return False
         decided = False
         try:
             # A *scheduled* compaction outranks a prune draw. Without this the
@@ -6358,7 +6720,7 @@ class SelfEvolvePipeline:
         by the R68 "Tasks of this run" block. Never stops the iteration."""
         self._lineage_history_text, self._lineage_history_nodes = "", 0
         self._lineage_history_attempts = []
-        if self.worktree is None or self._is_code_node():
+        if self.worktree is None or self._is_lane_node():
             return
         try:
             from . import lineage_history as lh
@@ -6409,7 +6771,7 @@ class SelfEvolvePipeline:
     def _repair_plan(self) -> dict | None:
         """R52-2: the lineage-wide repair target on this base commit (``repair.find_target`` over
         every campaign state.db), or None (the node starts fresh). Logged either way."""
-        if self.worktree is None or self._is_code_node():
+        if self.worktree is None or self._is_lane_node():
             return None
         from . import repair as repair_mod
         from .gate_units import claim_tolerance
@@ -6640,11 +7002,180 @@ class SelfEvolvePipeline:
         base = monet / root if root else monet
         return [(str(path.relative_to(monet)), path) for path in sorted(base.glob("*/SKILL.md"))]
 
+    # ── campaign record and skill disclosure (lineage_history) ───────────────────────────
+
+    @staticmethod
+    def _git_head(repo: Path) -> str:
+        """``git rev-parse HEAD`` of ``repo``; "" when it cannot be read."""
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                capture_output=True, text=True, check=False, timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+
+    def _campaign_record(self) -> dict:
+        """Identity of this node: the teacher traces it was shown, its edit lint, its skill files'
+        hashes, the evolvee and DarwinX commits, the prompt overlay's hash, the evolver model and
+        the traces disclosed beside its skills."""
+        import hashlib
+
+        teachers: Any = [{"task": str(task), "trace_path": str(path)}
+                         for task, path in self.__dict__.get("_skill_teacher_files") or []]
+        skills = {}
+        for rel, path in self._skill_files():
+            try:
+                skills[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError:
+                continue
+        prompt_dir = self.cfg.prompt_dir or ""
+        prompt_sha = ""
+        if prompt_dir:
+            blob = hashlib.sha256()
+            for path in sorted(Path(prompt_dir).expanduser().glob("*")):
+                if path.is_file():
+                    blob.update(path.name.encode())
+                    blob.update(b"\0")
+                    blob.update(hashlib.sha256(path.read_bytes()).digest())
+            prompt_sha = blob.hexdigest()
+        evolvee = ""
+        if self.worktree is not None:
+            evolvee = self._git_head(Path(self.worktree.monet_dir))
+        child = self.__dict__.get("child_node")
+        if not evolvee and child is not None:
+            evolvee = child.commit_sha or ""
+        provenance = list(self.__dict__.get("_skill_provenance") or [])
+        warnings = list(self.__dict__.get("_skill_disclosures") or [])
+        return {
+            "teacher": teachers or "none",
+            "edit_lint": self.__dict__.get("_edit_lint") or {"result": "not_run", "reasons": []},
+            "skill_sha256": skills,
+            "evolvee_commit": evolvee,
+            "plugin_commit": self._git_head(Path(__file__).resolve().parents[5]),
+            "prompt_dir_sha": prompt_sha,
+            "evolver_model": self.cfg.cursor_model,
+            "skill_disclosures": provenance + [w for w in warnings if w not in provenance],
+        }
+
+    def _stamp_campaign_record(self) -> None:
+        """Write the campaign record onto the node (``nodes.notes``, merged over what is there)
+        and its eval rows' metadata. lineage_history only (it adds ``nodes.notes`` to a state.db
+        without it). A failure is logged, never raised."""
+        if not self.cfg.lineage_history:
+            return
+        node = self.__dict__.get("child_node") or self.__dict__.get("parent_node")
+        if node is None:
+            return
+        try:
+            from .repair import ensure_notes_column
+            record = self._campaign_record()
+            ensure_notes_column(self.conn)
+            row = self.conn.execute("SELECT notes FROM nodes WHERE id = ?", (node.id,)).fetchone()
+            try:
+                prev = json.loads((row[0] if row else None) or "{}")
+            except (json.JSONDecodeError, TypeError):
+                prev = {}
+            notes = {**(prev if isinstance(prev, dict) else {}), **record}
+            tree.update_node(self.conn, node.id, notes=json.dumps(notes))
+            rows = self.conn.execute(
+                "SELECT id, metadata_json FROM node_evals WHERE campaign = ? AND node_id = ?",
+                (self.cfg.campaign, node.id),
+            ).fetchall()
+            for eval_id, meta_json in rows:
+                try:
+                    meta = json.loads(meta_json or "{}")
+                except json.JSONDecodeError:
+                    meta = {}
+                meta["campaign_record"] = record
+                self.conn.execute("UPDATE node_evals SET metadata_json = ? WHERE id = ?",
+                                  (json.dumps(meta), eval_id))
+            self.conn.commit()
+            self.log.info("campaign record on %s lint=%s teacher=%s", node.id,
+                          (record.get("edit_lint") or {}).get("result"),
+                          "none" if record.get("teacher") == "none" else "set")
+        except Exception as exc:  # noqa: BLE001 — bookkeeping must never break the pipeline
+            self.log.warning("campaign record stamp failed: %s", exc)
+
+    def _skill_disclosure_records(self) -> list[tuple[str, str]]:
+        """(task, trace path) of every trace this skill node was given, sorted, one per path:
+        the pieces and teacher files the benchmark's ``proposer_traces`` reported as included in
+        this iteration's prompts, and the claimed tasks' sample traces (``sample_scores``) in the
+        parent's and its ancestors' eval jobs."""
+        found: list[tuple[str, str]] = []
+        for item in self.__dict__.get("_failing_pieces") or []:
+            if isinstance(item, dict) and item.get("included") and item.get("traj"):
+                found.append((self._base_task(item.get("task")), str(item["traj"])))
+        for key in ("_self_contrast_pieces", "_repair_pieces"):
+            for item in self.__dict__.get(key) or []:
+                if isinstance(item, dict) and item.get("included", True) and item.get("traj"):
+                    found.append((self._base_task(item.get("task")), str(item["traj"])))
+        for task, path in self.__dict__.get("_skill_teacher_files") or []:
+            if path:
+                found.append((self._base_task(task), str(path)))
+        claimed = [str(t) for t in self.claimed_tasks or []]
+        for job in self._ancestor_job_paths():
+            for task in claimed:
+                for row in self._job_sample_rows(job, task):
+                    if row[3] and Path(row[3]).is_file():
+                        found.append((task, row[3]))
+        out: dict[str, str] = {}
+        for task, path in found:
+            out.setdefault(path, str(task))
+        return sorted(((task, path) for path, task in out.items()), key=lambda item: (item[0], item[1]))
+
+    def _write_skill_disclosure(self, base: str) -> None:
+        """Write the traces this skill node was given to a PROVENANCE.json beside every skill file
+        it changed since ``base`` and commit them. Never touches a skill file; the sidecar is
+        lineage bookkeeping (``LineageFiles``), so the diff scans skip it and nothing injects it.
+        lineage_history only; never on a lane node. A failure is logged, never raised."""
+        self._skill_provenance = []
+        if self.worktree is None:
+            return
+        try:
+            records = self._skill_disclosure_records()
+            self._skill_provenance = [f"provenance: {task} {path}" for task, path in records]
+            if not records:
+                return
+            monet = Path(self.worktree.monet_dir)
+            listed = subprocess.run(["git", "-C", str(monet), "diff", "--name-only", base, "HEAD"],
+                                    capture_output=True, text=True, check=False)
+            skills = {rel for rel, _path in self._skill_files()}
+            lf = self._lineage_files()
+            payload = lf.dumps_provenance(records)
+            changed: list[str] = []
+            for name in dict.fromkeys((listed.stdout or "").splitlines()):
+                rel = lf.provenance_rel(name) if name in skills else None
+                if rel is None:
+                    continue
+                dest = monet / rel
+                if dest.is_file() and dest.read_text(encoding="utf-8") == payload:
+                    continue
+                dest.write_text(payload, encoding="utf-8")
+                changed.append(rel)
+            self.log.info("skill provenance files: %s", ", ".join(changed) or "none")
+            if not changed:
+                return
+            added = subprocess.run(["git", "-C", str(monet), "add", "--", *changed],
+                                   capture_output=True, text=True, check=False)
+            if added.returncode != 0:
+                self.log.warning("skill provenance add failed: %s", (added.stderr or "")[:200])
+                return
+            committed = subprocess.run(["git", "-C", str(monet), "commit", "-m",
+                                        "Record skill provenance beside the skill.\n"],
+                                       capture_output=True, text=True, check=False)
+            self.log.info("skill provenance commit rc=%s", committed.returncode)
+            if committed.returncode != 0:
+                self.log.info("skill provenance stderr: %s", (committed.stderr or "")[:300])
+        except Exception as exc:  # noqa: BLE001 — bookkeeping must never break the iteration
+            self.log.warning("skill provenance failed: %s", exc)
+
     def _inherited_lint_hits(self) -> list[tuple[str, int, str, str]]:
         """R40: (file, line number, kind, line) of every parent skill line the benchmark's
         ``edit_lint`` would reject if it were added (the worktree is still at the parent before
         analyze). The same lint, one line at a time. Logged and shown; never a reject."""
-        if not self._hook_on("edit_lint") or self.worktree is None or self._is_code_node():
+        if not self._hook_on("edit_lint") or self.worktree is None or self._is_lane_node():
             return []
         hits: list[tuple[str, int, str, str]] = []
         instructions = self._claimed_instructions()
@@ -7016,7 +7547,7 @@ class SelfEvolvePipeline:
         unless its field is set (``teacher_corpus``, ``failing_claimed_traces``,
         ``self_contrast_traces``)."""
         if not (self.cfg.teacher_corpus or self.cfg.failing_claimed_traces
-                or self.cfg.self_contrast_traces) or self._is_code_node():
+                or self.cfg.self_contrast_traces) or self._is_lane_node():
             return ""
         return self._skill_teacher_block() + self._failing_claimed_trace_block() + self._self_contrast_trace_block()
 
@@ -7179,17 +7710,23 @@ class SelfEvolvePipeline:
             or self.cfg.self_contrast_traces or self.cfg.prompt_dir
             or self._hook_on("edit_lint") or self._hook_on("lint_rules_text")
             or self._hook_on("related_apps")
+            or self._is_lane_node()
         )
 
     def _render_analyze_with_extras(self, i: int, template: str, trials: list,
                                     task_trial_groups: list) -> str:
         """``_render_analyze_prompt`` when :meth:`_prompt_extras_on`."""
+        if self.cfg.pipeline_kind != "regression_resolve" and self._is_lane_node():
+            template = self._lane_template()
         ctx = self._prompt_context(
             i,
             parent_commit=self.parent_node.commit_sha,
             trials=trials,
             task_trial_groups=task_trial_groups,
         )
+        if self._is_lane_node():
+            # A lane node reads its own template only: no skill evidence appended.
+            return cursor_agent.render_prompt(self._template_path(template), self._lane_context(ctx))
         if self.cfg.lineage_history or self.cfg.near_miss_repair:
             ctx = self._with_lineage_blocks(ctx)
         ctx = self._with_evidence_context(ctx)
@@ -7238,6 +7775,9 @@ class SelfEvolvePipeline:
 
     def _render_implement_with_extras(self, template: str, ctx: dict) -> str:
         """``_render_implement_prompt`` when :meth:`_prompt_extras_on`."""
+        if self.cfg.pipeline_kind != "regression_resolve" and self._is_lane_node():
+            return cursor_agent.render_prompt(self._template_path(self._lane_template()),
+                                              self._lane_context(ctx))
         if self.cfg.lineage_history or self.cfg.near_miss_repair:
             ctx = self._with_lineage_blocks(ctx)
         ctx = self._with_evidence_context(ctx)
@@ -7841,6 +8381,8 @@ class SelfEvolvePipeline:
     def _finalize(self) -> int:
         if not self.child_node:
             return 0
+        if self.cfg.env_rate and self.__dict__.get("_gate_error"):
+            return self._finalize_gate_error()
         tree.update_pipeline(self.conn, self.pipeline_id, status="eval")
         tree.heartbeat(self.conn, self.pipeline_id)
 
@@ -8519,7 +9061,22 @@ class SelfEvolvePipeline:
             self.log.warning("could not archive final eval job %s", job_dir, exc_info=True)
             return job_dir
 
+    def _finalize_gate_error(self) -> int:
+        """Env gate error (the repro could not run): the node keeps its commit, unevaluated."""
+        shas = list(self.__dict__.get("_gate_error_shas") or [])
+        tip = shas[0] if shas else self.child_node.commit_sha
+        tree.update_node(self.conn, self.child_node.id, status="unevaluated", commit_sha=tip,
+                         commits_json=list(reversed(shas)) if shas else [])
+        self.child_node = tree.get_node(self.conn, self.child_node.id)
+        self.log.info("env gate error: node %s unevaluated, commit preserved %s",
+                      self.child_node.id, tip)
+        self._push_child_branch()
+        self._mark_done("unevaluated")
+        return 0
+
     def _mark_done(self, status: str) -> None:
+        if self.cfg.lineage_history:
+            self._stamp_campaign_record()
         tree.update_pipeline(
             self.conn, self.pipeline_id,
             status=status, finished_at=tree.utcnow_iso(),

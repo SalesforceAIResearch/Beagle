@@ -592,7 +592,8 @@ class DarwinXConfig(AlgorithmConfig):
         tolerance and the three escalation knobs are part of the per-task-mean gate; under the
         legacy gate nothing reads them, so setting one there would look like it took effect.
         Claimed escalation redraws at ``canary_escalate_k``; a near-miss repair child is chosen
-        from the lineage history.
+        from the lineage history. The lane rates are fractions, and a code or env node is judged
+        by the per-task-mean gate and rendered from a template only ``prompt_dir`` supplies.
         """
         if self.gate_basis != "task_mean":
             for name, on in (
@@ -605,6 +606,16 @@ class DarwinXConfig(AlgorithmConfig):
                 if on:
                     raise ValueError(
                         f"{name} requires gate_basis='task_mean': the legacy gate never reads it")
+        for name in ("skill_rate", "env_rate"):
+            val = getattr(self, name)
+            if val is not None and not 0.0 <= val <= 1.0:
+                raise ValueError(f"{name} must be within [0, 1] (got {val})")
+            if val is not None and self.gate_basis != "task_mean":
+                raise ValueError(f"{name} requires gate_basis='task_mean': code and env lane nodes "
+                                 "are judged by the per-task-mean gate")
+            if val is not None and not self.prompt_dir:
+                raise ValueError(f"{name} requires prompt_dir: the code and env lane templates "
+                                 "(code_implement.md / env_implement.md) are not built in")
         if self.escalate_claimed and self.canary_escalate_k is None:
             raise ValueError("escalate_claimed requires canary_escalate_k: claimed tasks are "
                              "redrawn at that k")

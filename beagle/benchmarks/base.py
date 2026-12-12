@@ -444,6 +444,20 @@ class EvolveHooks:
         """Why an env-lane patch is refused, or None (OSWorld-V2 plugin: ``env_apply.apply_env_patches``)."""
         return None
 
+    def lane_scope(self, lane: str) -> dict | None:
+        """Where a DarwinX lane node may edit, or None (the benchmark has no such lane).
+
+        ``lane`` is ``"env"`` or ``"code"`` (nodes drawn by ``env_rate`` / ``skill_rate``). Keys:
+        ``allow``, the path prefixes the node may change (a diff outside them is a Layer-2
+        violation); ``deny``, prefixes inside ``allow`` it may not change; for ``"env"`` also
+        ``tree``, the directory copied from the parent commit that the env patches (in the first
+        ``allow`` directory) are applied to with :meth:`env_gate` and the env repro tests
+        (``<allow>/test_*.py``) run against, and optionally ``python``, the interpreter that runs
+        those tests (absent: DarwinX's own, ``sys.executable``). None: no scope check; for
+        ``"env"``, DarwinX refuses ``env_rate`` > 0 at start (and an env node's gate would be an
+        error: no repro without a tree)."""
+        return None
+
     def base_task_id(self, task_id: str) -> str:
         """The task a sample or variant id belongs to (OSWorld-V2 plugin: ``seen.base_task``)."""
         return task_id

@@ -343,12 +343,22 @@ require `gate_basis: task_mean`; `escalate_claimed` requires
 | `proposer_sandbox` | bool | false | proposer stages run unsandboxed | true |
 | `sandbox_hide_paths` | list[str] | [] | none (read only with `proposer_sandbox`) | per host: the benchmark tree and results |
 | `sandbox_strip_globs` | list[str] | [] | none (read only with `proposer_sandbox`) | per host |
-| `skill_rate` | float \| None | None | no skill/code/env lane split | per campaign |
-| `env_rate` | float \| None | None | no env lane | per campaign |
-| `env_target` | str \| None | None | none | per campaign |
-| `env_target_doc` | str \| None | None | none | per campaign |
-| `code_theme` | str \| None | None | none | per campaign |
-| `code_trace` | str \| None | None | none | per campaign |
+| `skill_rate` | float \| None | None | no skill/code/env lane split (0 with no env lane: every node is a code node; needs `gate_basis: task_mean` and `prompt_dir`) | per campaign |
+| `env_rate` | float \| None | None | no env lane (the fraction of nodes drawn as env nodes; needs `gate_basis: task_mean` and `prompt_dir`) | per campaign |
+| `env_target` | str \| None | None | none (the env template's `env_target` slot) | per campaign |
+| `env_target_doc` | str \| None | None | none (the env template's `env_target_doc` slot) | per campaign |
+| `code_theme` | str \| None | None | none (the code template's `code_theme` slot) | per campaign |
+| `code_trace` | str \| None | None | none (the code template's `code_trace` slot) | per campaign |
+
+Lane nodes read `env_implement.md` / `code_implement.md`, which the built-in prompt set does not
+ship: `prompt_dir` must provide them. Setting either rate without `prompt_dir` is refused at load
+time, and the launch refuses, before anything starts, a lane that can be drawn whose template is
+missing (`env_implement.md` when `env_rate` > 0; `code_implement.md` when `skill_rate` is 0 with no
+env lane). Their scope (Layer 2) and the env repro tree come from the benchmark's
+`EvolveHooks.lane_scope`, and env patches are applied with `EvolveHooks.env_gate`. With
+`env_rate` > 0 a benchmark whose `lane_scope("env")` is None is refused when the pipeline starts;
+the scope's optional `python` key names the interpreter for the env repro tests (default: DarwinX's
+own).
 
 ## Suggested progression
 
