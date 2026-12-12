@@ -1,0 +1,16 @@
+{
+ "init_default_campaign": {
+  "dirs": [
+   "reports",
+   "reports/self_evolve",
+   "reports/self_evolve/fx-campaign",
+   "reports/self_evolve/fx-campaign/pipelines",
+   "reports/self_evolve/fx-campaign/pipelines/fx-init-pid",
+   "reports/self_evolve/fx-campaign/pipelines/fx-init-pid/cursor",
+   "reports/self_evolve/fx-campaign/prompts",
+   "reports/self_evolve/fx-campaign/prompts/fx-init-pid"
+  ],
+  "log": [],
+  "pipeline_id": "fx-init-pid"
+ }
+}

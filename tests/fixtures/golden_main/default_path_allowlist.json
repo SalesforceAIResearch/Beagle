@@ -1,0 +1,956 @@
+{
+ "generated_against": "origin/main 73e112f",
+ "rules": {
+  "a:hook-resolution": "resolving the benchmark's EvolveHooks in __init__: the resolver, the checks on its result and on env_rate / proposer_sandbox, and the registry lookup it reaches",
+  "a:field": "reads a new config field (or its hparam) before anything else on the line",
+  "a:predicate": "calls a dispatch predicate (_hook_on, _lineage_files_on, _is_lane_node, ...)",
+  "a:dispatch-fn": "body of a dispatch predicate or the hooks property",
+  "a:validator": "load-time validator of the new fields (DarwinXConfig)",
+  "a:parameter": "tests a new optional parameter whose unset value keeps origin/main's path",
+  "a:main-flag": "origin/main's own flag check, re-chained after a new branch",
+  "a:default-exit": "the early return right after a flag check",
+  "b:hook-default": "an EvolveHooks default (no-op or identity)"
+ },
+ "entries": [
+  {
+   "file": "beagle/agents/core/edit_driver.py",
+   "function": "run_cli",
+   "line": "if redact:",
+   "class": "a",
+   "rule": "a:parameter",
+   "source": "upstream"
+  },
+  {
+   "file": "beagle/agents/cursor/__init__.py",
+   "function": "CursorAgent.edit",
+   "line": "if attempt > 1 and cfg.get(\"keep_attempt_logs\"):",
+   "class": "a",
+   "rule": "a:parameter",
+   "source": "upstream"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/_launch.py",
+   "function": "_evolve_steps",
+   "line": "if getattr(cfg, \"step_error_tolerance\", None):",
+   "class": "a",
+   "rule": "a:field",
+   "source": "upstream"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/algorithm.py",
+   "function": "DarwinX.evolve",
+   "line": "if cfg.baseline_from:",
+   "class": "a",
+   "rule": "a:field",
+   "source": "upstream"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/algorithm.py",
+   "function": "DarwinX.evolve",
+   "line": "if cfg.skill_rate is not None or cfg.env_rate is not None:",
+   "class": "a",
+   "rule": "a:field",
+   "source": "upstream"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/config.py",
+   "function": "DarwinXConfig._check_gate_flag_dependencies",
+   "line": "(\"canary_escalate_k\", self.canary_escalate_k is not None),",
+   "class": "a",
+   "rule": "a:validator",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/config.py",
+   "function": "DarwinXConfig._check_gate_flag_dependencies",
+   "line": "(\"escalate_claimed\", bool(self.escalate_claimed)),",
+   "class": "a",
+   "rule": "a:validator",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/config.py",
+   "function": "DarwinXConfig._check_gate_flag_dependencies",
+   "line": "(\"final_keep_rule='claimed'\", self.final_keep_rule == \"claimed\"),",
+   "class": "a",
+   "rule": "a:validator",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/config.py",
+   "function": "DarwinXConfig._check_gate_flag_dependencies",
+   "line": "(\"gate_tolerance='parent_sd'\", self.gate_tolerance == \"parent_sd\"),",
+   "class": "a",
+   "rule": "a:validator",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/config.py",
+   "function": "DarwinXConfig._check_gate_flag_dependencies",
+   "line": "(\"rerun_allzero_parent_min\", self.rerun_allzero_parent_min is not None),",
+   "class": "a",
+   "rule": "a:validator",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/config.py",
+   "function": "DarwinXConfig._check_gate_flag_dependencies",
+   "line": "for name in (\"skill_rate\", \"env_rate\"):",
+   "class": "a",
+   "rule": "a:validator",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/config.py",
+   "function": "DarwinXConfig._check_gate_flag_dependencies",
+   "line": "for name, on in (",
+   "class": "a",
+   "rule": "a:validator",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/config.py",
+   "function": "DarwinXConfig._check_gate_flag_dependencies",
+   "line": "if on:",
+   "class": "a",
+   "rule": "a:validator",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/config.py",
+   "function": "DarwinXConfig._check_gate_flag_dependencies",
+   "line": "if self.escalate_claimed and self.canary_escalate_k is None:",
+   "class": "a",
+   "rule": "a:validator",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/config.py",
+   "function": "DarwinXConfig._check_gate_flag_dependencies",
+   "line": "if self.gate_basis != \"task_mean\":",
+   "class": "a",
+   "rule": "a:validator",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/config.py",
+   "function": "DarwinXConfig._check_gate_flag_dependencies",
+   "line": "if self.lineage_results_root is not None and not Path(self.lineage_results_root).is_dir():",
+   "class": "a",
+   "rule": "a:validator",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/config.py",
+   "function": "DarwinXConfig._check_gate_flag_dependencies",
+   "line": "if self.near_miss_repair and not self.lineage_history:",
+   "class": "a",
+   "rule": "a:validator",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/config.py",
+   "function": "DarwinXConfig._check_gate_flag_dependencies",
+   "line": "if self.proposer_sandbox and ((self.env_rate or 0.0) > 0.0",
+   "class": "a",
+   "rule": "a:validator",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/config.py",
+   "function": "DarwinXConfig._check_gate_flag_dependencies",
+   "line": "if val is not None and not 0.0 <= val <= 1.0:",
+   "class": "a",
+   "rule": "a:validator",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/config.py",
+   "function": "DarwinXConfig._check_gate_flag_dependencies",
+   "line": "if val is not None and not self.prompt_dir:",
+   "class": "a",
+   "rule": "a:validator",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/config.py",
+   "function": "DarwinXConfig._check_gate_flag_dependencies",
+   "line": "if val is not None and self.gate_basis != \"task_mean\":",
+   "class": "a",
+   "rule": "a:validator",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/config.py",
+   "function": "DarwinXConfig._check_gate_flag_dependencies",
+   "line": "return self",
+   "class": "a",
+   "rule": "a:validator",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/config.py",
+   "function": "DarwinXConfig._check_gate_flag_dependencies",
+   "line": "val = getattr(self, name)",
+   "class": "a",
+   "rule": "a:validator",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/meta_agent.py",
+   "function": "run",
+   "line": "if sandbox:",
+   "class": "a",
+   "rule": "a:parameter",
+   "source": "upstream"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/generalization.py",
+   "function": "scan_diff",
+   "line": "if task_id_match == \"token\":",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/meta_agent.py",
+   "function": "run",
+   "line": "if kwargs.pop(\"sandbox\", False):",
+   "class": "a",
+   "rule": "a:parameter",
+   "source": "upstream"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline.__init__",
+   "line": "if (cfg.env_rate is not None and float(cfg.env_rate) > 0.0",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline.__init__",
+   "line": "if cfg.proposer_sandbox and (",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline.__init__",
+   "line": "if hooks_unresolved and cfg.gate_basis == \"task_mean\":",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline.__init__",
+   "line": "if hooks_unresolved:",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline.__init__",
+   "line": "self._hooks, hooks_unresolved = _resolve_evolve_hooks(cfg.config_path)",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._acquire_claimed_tasks",
+   "line": "if self.cfg.claim_active_failing_only:",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._finalize",
+   "line": "deltas=(improved_tasks, regressed_tasks) if self.cfg.gate_basis == \"task_mean\" else None,",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._finalize",
+   "line": "if self.cfg.env_rate and self.__dict__.get(\"_gate_error\"):",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._finalize",
+   "line": "if self.cfg.final_keep_rule == \"claimed\":",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._finalize",
+   "line": "if self.cfg.gate_basis == \"task_mean\" and self.cfg.rerun_allzero_parent_min is not None:",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._finalize",
+   "line": "if self.cfg.gate_basis == \"task_mean\":",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._finalize",
+   "line": "if self.cfg.lineage_history:",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._heldout_check_on",
+   "line": "return bool(self.cfg.lineage_heldout_tasks or self.cfg.lineage_heldout_append)",
+   "class": "a",
+   "rule": "a:dispatch-fn",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._hook_on",
+   "line": "from beagle.benchmarks.base import EvolveHooks",
+   "class": "a",
+   "rule": "a:dispatch-fn",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._hook_on",
+   "line": "return getattr(type(self.hooks), name, None) is not getattr(EvolveHooks, name, None)",
+   "class": "a",
+   "rule": "a:dispatch-fn",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._is_code_node",
+   "line": "if self.cfg.skill_rate is None:",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._is_code_node",
+   "line": "return False",
+   "class": "a",
+   "rule": "a:default-exit",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._is_consolidate_node",
+   "line": "if getattr(self, \"cfg\", None) is not None and self._is_lane_node():",
+   "class": "a",
+   "rule": "a:predicate",
+   "source": "upstream"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._is_env_node",
+   "line": "if not self.cfg.env_rate:",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._is_env_node",
+   "line": "return False",
+   "class": "a",
+   "rule": "a:default-exit",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._is_lane_node",
+   "line": "return self._is_env_node() or self._is_code_node()",
+   "class": "a",
+   "rule": "a:dispatch-fn",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._is_prune_node",
+   "line": "if getattr(self, \"cfg\", None) is not None and self._is_lane_node():",
+   "class": "a",
+   "rule": "a:predicate",
+   "source": "upstream"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._lineage_files_on",
+   "line": "or self.cfg.lineage_heldout_append)",
+   "class": "a",
+   "rule": "a:dispatch-fn",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._lineage_files_on",
+   "line": "return bool(self.cfg.lineage_history or self.cfg.lineage_heldout_tasks",
+   "class": "a",
+   "rule": "a:dispatch-fn",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._mini_eval_accepts",
+   "line": "if self.cfg.gate_basis == \"task_mean\" and self.cfg.pipeline_kind != \"regression_resolve\":",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._persist_node_eval_result",
+   "line": "if self.cfg.gate_basis == \"task_mean\" and deltas is not None:",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._persist_node_eval_result",
+   "line": "if self.cfg.gate_basis == \"task_mean\":",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._persist_node_eval_result",
+   "line": "if self.cfg.lineage_history:",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._pick_guard_canaries",
+   "line": "if self.cfg.guard_canary_tasks:",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._prompt_extras_on",
+   "line": "or self._hook_on(\"edit_lint\") or self._hook_on(\"lint_rules_text\")",
+   "class": "a",
+   "rule": "a:dispatch-fn",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._prompt_extras_on",
+   "line": "or self._hook_on(\"related_apps\")",
+   "class": "a",
+   "rule": "a:dispatch-fn",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._prompt_extras_on",
+   "line": "or self._is_lane_node()",
+   "class": "a",
+   "rule": "a:dispatch-fn",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._prompt_extras_on",
+   "line": "or self.cfg.proposer_sandbox",
+   "class": "a",
+   "rule": "a:dispatch-fn",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._prompt_extras_on",
+   "line": "or self.cfg.self_contrast_traces or self.cfg.prompt_dir",
+   "class": "a",
+   "rule": "a:dispatch-fn",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._prompt_extras_on",
+   "line": "or self.cfg.teacher_corpus or self.cfg.failing_claimed_traces",
+   "class": "a",
+   "rule": "a:dispatch-fn",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._prompt_extras_on",
+   "line": "return bool(",
+   "class": "a",
+   "rule": "a:dispatch-fn",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._prompt_extras_on",
+   "line": "self.cfg.lineage_history or self.cfg.near_miss_repair",
+   "class": "a",
+   "rule": "a:dispatch-fn",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._render_analyze_prompt",
+   "line": "if self._prompt_extras_on():",
+   "class": "a",
+   "rule": "a:predicate",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._render_implement_prompt",
+   "line": "if self._prompt_extras_on():",
+   "class": "a",
+   "rule": "a:predicate",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._run_iteration",
+   "line": "elif _fractional_gate_on():",
+   "class": "a",
+   "rule": "a:main-flag",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._run_iteration",
+   "line": "if self._heldout_check_on() and self._stop_for_heldout(i, outcome):",
+   "class": "a",
+   "rule": "a:predicate",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._run_iteration",
+   "line": "if self._hook_on(\"after_eval\"):",
+   "class": "a",
+   "rule": "a:predicate",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._run_iteration",
+   "line": "if self._hook_on(\"edit_lint\"):",
+   "class": "a",
+   "rule": "a:predicate",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._run_iteration",
+   "line": "if self._hook_on(\"related_apps\"):",
+   "class": "a",
+   "rule": "a:predicate",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._run_iteration",
+   "line": "if self._is_lane_node():",
+   "class": "a",
+   "rule": "a:predicate",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._run_iteration",
+   "line": "if self._lineage_files_on():",
+   "class": "a",
+   "rule": "a:predicate",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._run_iteration",
+   "line": "if self._trace_stats_on() and self._stop_for_trace_stats(i, outcome):",
+   "class": "a",
+   "rule": "a:predicate",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._run_iteration",
+   "line": "if self._trace_stats_on():",
+   "class": "a",
+   "rule": "a:predicate",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._run_iteration",
+   "line": "if self.cfg.env_rate and _gate_rejects and self.__dict__.get(\"_env_gate_error\"):",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._run_iteration",
+   "line": "if self.cfg.gate_basis == \"task_mean\":",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._run_iteration",
+   "line": "if self.cfg.lineage_history and not self._is_lane_node():",
+   "class": "a",
+   "rule": "a:predicate",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._run_iteration",
+   "line": "if self.cfg.lineage_history:",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._run_iteration",
+   "line": "if self.cfg.near_miss_repair and i == 1:",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._run_iteration",
+   "line": "if self.cfg.proposer_sandbox and self._stop_for_sandbox(i, outcome, breach):",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._run_iteration",
+   "line": "if self.cfg.proposer_sandbox:",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._run_iteration",
+   "line": "if self.cfg.teacher_corpus and self._stop_for_teacher_block(i, outcome):",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._run_iteration",
+   "line": "task_id_match=self.cfg.task_id_match,",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._run_mini_eval_screened",
+   "line": "if self.cfg.gate_basis == \"task_mean\":",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._template_path",
+   "line": "return _prompt_path(name, overlay=self.cfg.prompt_dir)",
+   "class": "a",
+   "rule": "a:field",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._trace_stats_on",
+   "line": "or self.cfg.teacher_corpus or self.cfg.lineage_history)",
+   "class": "a",
+   "rule": "a:dispatch-fn",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline._trace_stats_on",
+   "line": "return bool(self.cfg.failing_claimed_traces or self.cfg.self_contrast_traces",
+   "class": "a",
+   "rule": "a:dispatch-fn",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline.hooks",
+   "line": "from beagle.benchmarks.base import EvolveHooks",
+   "class": "a",
+   "rule": "a:dispatch-fn",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline.hooks",
+   "line": "hooks = EvolveHooks()",
+   "class": "a",
+   "rule": "a:dispatch-fn",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline.hooks",
+   "line": "hooks = self.__dict__.get(\"_hooks\")",
+   "class": "a",
+   "rule": "a:dispatch-fn",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline.hooks",
+   "line": "if hooks is None:",
+   "class": "a",
+   "rule": "a:dispatch-fn",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "SelfEvolvePipeline.hooks",
+   "line": "return hooks",
+   "class": "a",
+   "rule": "a:dispatch-fn",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "_prompt_path",
+   "line": "if overlay:",
+   "class": "a",
+   "rule": "a:parameter",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "_resolve_evolve_hooks",
+   "line": "bench = raw.get(\"benchmark\") if isinstance(raw, dict) else None",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "_resolve_evolve_hooks",
+   "line": "benchmark = _get_benchmark(name)",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "_resolve_evolve_hooks",
+   "line": "from beagle.benchmarks import get as _get_benchmark",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "_resolve_evolve_hooks",
+   "line": "from beagle.benchmarks.base import EvolveHooks",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "_resolve_evolve_hooks",
+   "line": "hooks = benchmark.evolve_hooks(dict(bench)) if takes_block else benchmark.evolve_hooks()",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "_resolve_evolve_hooks",
+   "line": "if not (isinstance(name, str) and name.strip()):",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "_resolve_evolve_hooks",
+   "line": "if not isinstance(hooks, EvolveHooks):",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "_resolve_evolve_hooks",
+   "line": "import inspect",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "_resolve_evolve_hooks",
+   "line": "import yaml",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "_resolve_evolve_hooks",
+   "line": "name = bench.get(\"name\") if isinstance(bench, dict) else None",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "_resolve_evolve_hooks",
+   "line": "name = name.strip()",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "_resolve_evolve_hooks",
+   "line": "raw = yaml.safe_load(Path(config_path).read_text(encoding=\"utf-8\")) or {}",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "_resolve_evolve_hooks",
+   "line": "return hooks, None",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "_resolve_evolve_hooks",
+   "line": "takes_block = bool(inspect.signature(benchmark.evolve_hooks).parameters)",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "_resolve_evolve_hooks",
+   "line": "try:",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/benchmarks/base.py",
+   "function": "Benchmark.evolve_hooks",
+   "line": "return EvolveHooks()",
+   "class": "b",
+   "rule": "b:hook-default",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/benchmarks/registry.py",
+   "function": "get",
+   "line": "return BENCHMARKS.get(name)()",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/registry.py",
+   "function": "Registry.get",
+   "line": "return self._entries[name]",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/registry.py",
+   "function": "Registry.get",
+   "line": "try:",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "replay"
+  },
+  {
+   "file": "beagle/rollout/run_record.py",
+   "function": "benchmark_summary",
+   "line": "**({\"num_unmeasured\": int(num_unmeasured)} if num_unmeasured is not None else {}),",
+   "class": "a",
+   "rule": "a:parameter",
+   "source": "upstream"
+  },
+  {
+   "file": "beagle/rollout/runner.py",
+   "function": "Runner.run._run_group",
+   "line": "num_unmeasured=getattr(report, \"num_unmeasured\", None),",
+   "class": "a",
+   "rule": "a:parameter",
+   "source": "upstream"
+  },
+  {
+   "file": "beagle/trainer/__init__.py",
+   "function": "Trainer.dry_run",
+   "line": "if dict(self.algorithm.hparams).get(\"gate_basis\") == \"task_mean\":",
+   "class": "a",
+   "rule": "a:field",
+   "source": "upstream"
+  },
+  {
+   "file": "beagle/algorithms/darwinx/vendor/evolve/pipeline.py",
+   "function": "_resolve_evolve_hooks",
+   "line": "hooks = benchmark.evolve_hooks()",
+   "class": "a",
+   "rule": "a:hook-resolution",
+   "source": "earlier commits"
+  }
+ ],
+ "dropped_calls": [
+  "SelfEvolvePipeline._heldout_check_on",
+  "SelfEvolvePipeline._hook_on",
+  "SelfEvolvePipeline._is_code_node",
+  "SelfEvolvePipeline._is_env_node",
+  "SelfEvolvePipeline._is_lane_node",
+  "SelfEvolvePipeline._lineage_files_on",
+  "SelfEvolvePipeline._prompt_extras_on",
+  "SelfEvolvePipeline._trace_stats_on",
+  "SelfEvolvePipeline.hooks",
+  "_resolve_evolve_hooks"
+ ]
+}

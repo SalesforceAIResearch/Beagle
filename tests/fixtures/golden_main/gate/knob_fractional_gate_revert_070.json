@@ -1,0 +1,99 @@
+{
+ "expected": {
+  "canary_passed": false,
+  "canary_tasks": [
+   "t-e",
+   "t-f",
+   "t-d"
+  ],
+  "failed_canary_tasks": [
+   "t-e",
+   "t-f",
+   "t-d"
+  ],
+  "gate_calls": [
+   "_mixture_floor_allows"
+  ],
+  "guard_violations": [],
+  "mini_eval_calls": 1,
+  "mini_eval_net_gain": -2,
+  "mini_eval_tasks": [
+   "t-a",
+   "t-b",
+   "t-e",
+   "t-f",
+   "t-d"
+  ],
+  "reason": "guard tripped (Layer 3): canary regressed: ['t-e', 't-f', 't-d']",
+  "reset_calls": 1,
+  "reverted": true
+ },
+ "id": "knob_fractional_gate_revert_070",
+ "inputs": {
+  "claimed_tasks": [
+   "t-a",
+   "t-b"
+  ],
+  "config": {
+   "fractional_gate": true,
+   "regression_margin": 0.2
+  },
+  "diff_text": "diff --git a/src/agent.py b/src/agent.py\n--- a/src/agent.py\n+++ b/src/agent.py\n@@ -1,2 +1,3 @@\n import os\n+RETRIES = 2\n def run():\n",
+  "guard_canary_count": 3,
+  "guard_enabled": true,
+  "iteration": 1,
+  "mini": {
+   "n_errors": 0,
+   "n_trials": 9,
+   "score": 0.5,
+   "task_pass_rates": {
+    "t-a": 1.0,
+    "t-b": 0.0,
+    "t-c": 0.7,
+    "t-d": 0.7,
+    "t-e": 0.7,
+    "t-f": 0.7,
+    "t-g": 0.7,
+    "t-h": 0.7
+   },
+   "task_rewards": {
+    "t-a": 1.0,
+    "t-b": 0.0,
+    "t-c": 1.0,
+    "t-d": 1.0,
+    "t-e": 1.0,
+    "t-f": 1.0,
+    "t-g": 1.0,
+    "t-h": 1.0
+   }
+  },
+  "parent": {
+   "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "failed_tasks": [
+    "t-a",
+    "t-b"
+   ],
+   "id": "fx-parent",
+   "score": 0.5,
+   "solved_tasks": [
+    "t-c",
+    "t-d",
+    "t-e",
+    "t-f",
+    "t-g",
+    "t-h"
+   ]
+  },
+  "passing_for_canary": [
+   "t-c",
+   "t-d",
+   "t-e",
+   "t-f",
+   "t-g",
+   "t-h"
+  ],
+  "pipeline_id": "fx-pid",
+  "pipeline_kind": "evolve"
+ },
+ "seam": "run_iteration"
+}

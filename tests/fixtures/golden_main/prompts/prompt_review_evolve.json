@@ -1,0 +1,36 @@
+{
+ "expected": {
+  "len": 1648,
+  "sha256": "8de8d2a7c31eb9c065e64d93473c76c25b16969b5b5db51acffc70cb4131aabb"
+ },
+ "id": "prompt_review_evolve",
+ "inputs": {
+  "builder": "review",
+  "claimed_tasks": [
+   "t-a",
+   "t-b"
+  ],
+  "input_logs": "/fx/job-missing",
+  "iteration": 1,
+  "max_loop_iters": 3,
+  "parent": {
+   "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "failed_tasks": [
+    "t-a",
+    "t-b"
+   ],
+   "id": "fx-parent",
+   "score": 0.5,
+   "solved_tasks": [
+    "t-c",
+    "t-d",
+    "t-e",
+    "t-f",
+    "t-g",
+    "t-h"
+   ]
+  },
+  "plan_text": "## Plan\n\n1. fx step\n"
+ },
+ "seam": "prompt"
+}

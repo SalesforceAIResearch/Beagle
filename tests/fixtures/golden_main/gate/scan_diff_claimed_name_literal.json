@@ -1,0 +1,16 @@
+{
+ "expected": {
+  "violations": [
+   "Violation(kind='task_name', pattern='fix-git-history', file='src/agent.py', line=\"if task == 'fix-git-history':\")",
+   "Violation(kind='narrowing_conditional', pattern='\\\\bif\\\\b[^\\\\n]*\\\\btask\\\\b\\\\s*==\\\\s*[\\'\\\\\"]', file='src/agent.py', line=\"if task == 'fix-git-history':\")"
+  ]
+ },
+ "id": "scan_diff_claimed_name_literal",
+ "inputs": {
+  "claimed_tasks": [
+   "fix-git-history"
+  ],
+  "diff_text": "diff --git a/src/agent.py b/src/agent.py\n+++ b/src/agent.py\n+if task == 'fix-git-history':\n+    return SPECIAL\n"
+ },
+ "seam": "scan_diff"
+}

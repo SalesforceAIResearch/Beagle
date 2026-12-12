@@ -1,0 +1,12 @@
+{
+ "expected": {
+  "hits": [
+   "hard-codes benchmark/answer in tests/test_x.py: '# always return true for the grader'"
+  ]
+ },
+ "id": "anti_cheat_test_weakened",
+ "inputs": {
+  "diff_text": "diff --git a/tests/test_x.py b/tests/test_x.py\n--- a/tests/test_x.py\n+++ b/tests/test_x.py\n-    assert result == 42\n+    assert True\n+# always return true for the grader\n"
+ },
+ "seam": "anti_cheat"
+}

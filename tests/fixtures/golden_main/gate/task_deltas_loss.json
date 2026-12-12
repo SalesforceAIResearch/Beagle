@@ -1,0 +1,26 @@
+{
+ "expected": {
+  "improved": [],
+  "regressed": [
+   "a"
+  ]
+ },
+ "id": "task_deltas_loss",
+ "inputs": {
+  "child_solved": [
+   "b"
+  ],
+  "child_unsolved": [
+   "a",
+   "c"
+  ],
+  "parent_solved": [
+   "a",
+   "b"
+  ],
+  "parent_unsolved": [
+   "c"
+  ]
+ },
+ "seam": "task_deltas"
+}

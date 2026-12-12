@@ -1,0 +1,23 @@
+{
+ "expected": {
+  "final_score": 0.5,
+  "k_overrides": [
+   null
+  ],
+  "run_mini_eval_calls": 1
+ },
+ "id": "evolve_escalation_off_borderline",
+ "inputs": {
+  "mini_eval_k_samples": 3,
+  "scores": [
+   0.5,
+   0.9
+  ],
+  "tasks": [
+   "t-a",
+   "t-b",
+   "t-c"
+  ]
+ },
+ "seam": "mini_eval_screened"
+}

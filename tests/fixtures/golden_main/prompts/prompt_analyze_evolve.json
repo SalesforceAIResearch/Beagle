@@ -1,0 +1,36 @@
+{
+ "expected": {
+  "len": 8602,
+  "sha256": "0fa7dd0d6a53874977bca352528546dce98349829f123911ac6ceceae2d9b474"
+ },
+ "id": "prompt_analyze_evolve",
+ "inputs": {
+  "builder": "analyze",
+  "claimed_tasks": [
+   "t-a",
+   "t-b"
+  ],
+  "input_logs": "/fx/job-missing",
+  "iteration": 1,
+  "max_loop_iters": 3,
+  "parent": {
+   "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "failed_tasks": [
+    "t-a",
+    "t-b"
+   ],
+   "id": "fx-parent",
+   "score": 0.5,
+   "solved_tasks": [
+    "t-c",
+    "t-d",
+    "t-e",
+    "t-f",
+    "t-g",
+    "t-h"
+   ]
+  },
+  "plan_text": "## Plan\n\n1. fx step\n"
+ },
+ "seam": "prompt"
+}

@@ -1,0 +1,11 @@
+{
+ "expected": {
+  "improved": false
+ },
+ "id": "improved_spec_tie",
+ "inputs": {
+  "final_score": 0.4,
+  "parent_score": 0.4
+ },
+ "seam": "improved_spec"
+}

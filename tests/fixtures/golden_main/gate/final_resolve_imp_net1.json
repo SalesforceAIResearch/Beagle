@@ -1,0 +1,19 @@
+{
+ "expected": {
+  "accepts": true,
+  "net_gain": 1
+ },
+ "id": "final_resolve_imp_net1",
+ "inputs": {
+  "improved_tasks": [
+   "x",
+   "z"
+  ],
+  "pipeline_kind": "regression_resolve",
+  "regressed_tasks": [
+   "y"
+  ],
+  "score_improved": true
+ },
+ "seam": "resolver_final"
+}

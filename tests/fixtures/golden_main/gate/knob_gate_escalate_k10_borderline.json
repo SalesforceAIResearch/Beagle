@@ -1,0 +1,27 @@
+{
+ "expected": {
+  "final_score": 0.9,
+  "k_overrides": [
+   null,
+   10
+  ],
+  "run_mini_eval_calls": 2
+ },
+ "id": "knob_gate_escalate_k10_borderline",
+ "inputs": {
+  "config": {
+   "gate_escalate_k": 10
+  },
+  "mini_eval_k_samples": 3,
+  "scores": [
+   0.5,
+   0.9
+  ],
+  "tasks": [
+   "t-a",
+   "t-b",
+   "t-c"
+  ]
+ },
+ "seam": "mini_eval_screened"
+}
