@@ -360,6 +360,51 @@ class DarwinXConfig(AlgorithmConfig):
     defer_node_full_eval: bool | None = None
     routed_code: bool | None = None
 
+    # -- OSWorld-V2 integration fields (docs/darwinx-configuration.md) ----------------------------
+    #: Passed to the driver as hparams onto the PipelineConfig field of the same name (no env var).
+    #: None = unset: PipelineConfig's own default applies (it is the single source of truth, and
+    #: every one of its defaults reproduces the pre-existing behaviour). The OSWorld-V2 preset sets them.
+    #: Gate and keep rules.
+    gate_basis: Literal["legacy", "task_mean"] | None = None
+    final_keep_rule: Literal["score", "claimed"] | None = None
+    gate_tolerance: Literal["fixed", "parent_sd"] | None = None
+    canary_escalate_k: int | None = None
+    escalate_claimed: bool | None = None
+    rerun_allzero_parent_min: float | None = None
+    claim_active_failing_only: bool | None = None
+    task_id_match: Literal["substring", "token"] | None = None
+    step_error_tolerance: int | None = None
+    infra_abort_rate: float | None = None
+    #: Canaries and held-out tasks. ``guard_canary_count`` is the driver's existing field (default 1).
+    guard_canary_count: int | None = None
+    guard_canary_tasks: list[str] | None = None
+    lineage_heldout_tasks: list[str] | None = None
+    lineage_heldout_source: str | None = None   # provenance label recorded in HELDOUT.json
+    lineage_heldout_pending: list[str] | None = None
+    lineage_heldout_append: list[str] | None = None
+    lineage_root_commit: str | None = None
+    baseline_from: str | list[str] | None = None
+    #: Proposer evidence and lineage memory.
+    lineage_history: bool | None = None
+    near_miss_repair: bool | None = None
+    self_contrast_traces: bool | None = None
+    failing_claimed_traces: bool | None = None
+    teacher_corpus: str | None = None
+    teacher_sources: Literal["self", "all"] | None = None
+    teacher_exclude: list[str] | None = None
+    prompt_dir: str | None = None
+    #: Proposer sandbox.
+    proposer_sandbox: bool | None = None
+    sandbox_hide_paths: list[str] | None = None
+    sandbox_strip_globs: list[str] | None = None
+    #: Lane selection (skill / code / env nodes).
+    skill_rate: float | None = None
+    env_rate: float | None = None
+    env_target: str | None = None
+    env_target_doc: str | None = None
+    code_theme: str | None = None
+    code_trace: str | None = None
+
     # -- trace-QC / trace_analyzer (DARWINX_EVOLVE_TRACE_QC* + DARWINX_TRACE_*) -------------------
     #: Enable the rule-based trace-QC digest fed to the analyze prompt, and its LLM phase. (The
     #: LLM phase also needs the trace_analyzer LLM client pointed at the gateway — a separate
@@ -535,6 +580,35 @@ class DarwinXConfig(AlgorithmConfig):
                 suffix = "".join(c if c.isalnum() else "_" for c in benchmark).upper()
                 env[f"{base}_{suffix}"] = str(n)
         return env
+
+    @model_validator(mode="after")
+    def _check_gate_flag_dependencies(self) -> DarwinXConfig:
+        """Reject OSWorld-V2 gate flags set without the flag they act through.
+
+        None and the driver's own default both mean "unset". The claimed keep rule, the claimed
+        tolerance and the three escalation knobs are part of the per-task-mean gate; under the
+        legacy gate nothing reads them, so setting one there would look like it took effect.
+        Claimed escalation redraws at ``canary_escalate_k``; a near-miss repair child is chosen
+        from the lineage history.
+        """
+        if self.gate_basis != "task_mean":
+            for name, on in (
+                ("final_keep_rule='claimed'", self.final_keep_rule == "claimed"),
+                ("gate_tolerance='parent_sd'", self.gate_tolerance == "parent_sd"),
+                ("canary_escalate_k", self.canary_escalate_k is not None),
+                ("escalate_claimed", bool(self.escalate_claimed)),
+                ("rerun_allzero_parent_min", self.rerun_allzero_parent_min is not None),
+            ):
+                if on:
+                    raise ValueError(
+                        f"{name} requires gate_basis='task_mean': the legacy gate never reads it")
+        if self.escalate_claimed and self.canary_escalate_k is None:
+            raise ValueError("escalate_claimed requires canary_escalate_k: claimed tasks are "
+                             "redrawn at that k")
+        if self.near_miss_repair and not self.lineage_history:
+            raise ValueError("near_miss_repair requires lineage_history: the repair target is "
+                             "picked from the lineage's rejected siblings")
+        return self
 
     @model_validator(mode="after")
     def _reject_defer_without_a_shared_panel(self) -> "DarwinXConfig":

@@ -884,6 +884,49 @@ class PipelineConfig:
     # from the target node's regressed_tasks list.
     pipeline_kind: str = "evolve"
 
+    # ── OSWorld-V2 integration fields (docs/darwinx-configuration.md) ─────────────────────────
+    # Declared here so the launcher can pass them as hparams; every default reproduces the
+    # behaviour this pipeline had before they existed. Nothing reads them yet.
+    # Gate and keep rules.
+    gate_basis: str = "legacy"                    # "legacy" | "task_mean"
+    final_keep_rule: str = "score"                # "score" | "claimed"
+    gate_tolerance: str = "fixed"                 # "fixed" | "parent_sd"
+    canary_escalate_k: int | None = None
+    escalate_claimed: bool = False
+    rerun_allzero_parent_min: float | None = None
+    claim_active_failing_only: bool = False
+    task_id_match: str = "substring"             # "substring" | "token"
+    step_error_tolerance: int = 0
+    infra_abort_rate: float | None = None         # None = no baseline infra abort
+    # Canaries and held-out tasks.
+    guard_canary_tasks: list[str] = field(default_factory=list)
+    lineage_heldout_tasks: list[str] | None = None
+    lineage_heldout_source: str = "config"
+    lineage_heldout_pending: list[str] | None = None
+    lineage_heldout_append: list[str] | None = None
+    lineage_root_commit: str | None = None
+    baseline_from: Any = None                     # str | list[str] | None
+    # Proposer evidence and lineage memory.
+    lineage_history: bool = False
+    near_miss_repair: bool = False
+    self_contrast_traces: bool = False
+    failing_claimed_traces: bool = False
+    teacher_corpus: str | None = None
+    teacher_sources: str = "self"                 # "self" | "all"
+    teacher_exclude: list[str] | None = None
+    prompt_dir: str | None = None
+    # Proposer sandbox.
+    proposer_sandbox: bool = False
+    sandbox_hide_paths: list[str] = field(default_factory=list)
+    sandbox_strip_globs: list[str] = field(default_factory=list)
+    # Lane selection (skill / code / env nodes).
+    skill_rate: float | None = None
+    env_rate: float | None = None
+    env_target: str | None = None
+    env_target_doc: str | None = None
+    code_theme: str | None = None
+    code_trace: str | None = None
+
     @property
     def analyze_timeout_s(self) -> int:
         return _stage_timeout("ANALYZE", self.cursor_analyze_timeout_s or self.cursor_timeout_s)

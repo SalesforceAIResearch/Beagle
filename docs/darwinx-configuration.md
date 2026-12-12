@@ -295,6 +295,59 @@ algorithm:
 Use this only when a separate confirmation step will evaluate the selected candidates at the
 reported metric and sample count.
 
+## OSWorld-V2 integration fields
+
+These fields come from the OSWorld-V2 campaigns. Each one is declared on `DarwinXConfig` and on the
+driver's `PipelineConfig` under the same name, so a value set under `algorithm.hparams` reaches
+the pipeline directly; none is translated to a `DARWINX_*` variable. On `DarwinXConfig` every one
+of them is `None` by default, meaning unset: the `PipelineConfig` default shown below then applies.
+`PipelineConfig` is the single source of truth for defaults, and each reproduces the behaviour the
+pipeline had before the field existed. The OSWorld-V2 column is the value the
+OSWorld-V2 preset uses; "per campaign" means each campaign config sets it.
+
+Load-time rules (a value equal to the default counts as unset): `final_keep_rule: claimed`,
+`gate_tolerance: parent_sd`, `canary_escalate_k`, `escalate_claimed` and `rerun_allzero_parent_min`
+require `gate_basis: task_mean`; `escalate_claimed` requires
+`canary_escalate_k`; `near_miss_repair` requires `lineage_history`.
+
+| field | type | PipelineConfig default | behaviour at the default (as before) | OSWorld-V2 |
+|---|---|---|---|---|
+| `gate_basis` | `"legacy"` \| `"task_mean"` | `legacy` | canary fails on reward < 1.0 (or rate < 1 - `regression_margin` with `fractional_gate`); the iteration is kept when no canary fails | `task_mean` |
+| `final_keep_rule` | `"score"` \| `"claimed"` | `score` | a node is improved when its final score is strictly above the parent's | `claimed` |
+| `gate_tolerance` | `"fixed"` \| `"parent_sd"` | `fixed` | no claimed-task tolerance (read only under `task_mean`) | per campaign (`parent_sd` in some) |
+| `canary_escalate_k` | int \| None | None | no per-canary redraw (`gate_escalate_k` keeps its meaning: borderline re-run at that k) | 3 |
+| `escalate_claimed` | bool | false | claimed tasks are not redrawn | true |
+| `rerun_allzero_parent_min` | float \| None | None | an all-zero child sample is not re-run | 0.8 |
+| `claim_active_failing_only` | bool | false | `priority_tasks` only reorders the claim pool | true |
+| `task_id_match` | `"substring"` \| `"token"` | `substring` | Layer 2 flags a diff that contains a claimed task id anywhere, even inside a longer number (`080` in `1080`) | `token` |
+| `step_error_tolerance` | int | 0 | an exception in an evolve step ends the run | 3 |
+| `infra_abort_rate` | float \| None | None | no baseline abort on the infra-failure rate | 0.20 |
+| `guard_canary_count` | int | 1 (existing field) | the driver's existing canary count | per campaign (2 or 4) |
+| `guard_canary_tasks` | list[str] | [] | canaries are picked from the parent's passing tasks | per campaign |
+| `lineage_heldout_tasks` | list[str] \| None | None | no held-out set is frozen into the lineage | per campaign |
+| `lineage_heldout_source` | str | `config` | provenance label only | per campaign |
+| `lineage_heldout_pending` | list[str] \| None | None | none | per campaign |
+| `lineage_heldout_append` | list[str] \| None | None | none | per campaign |
+| `lineage_root_commit` | str \| None | None | the lineage starts at the campaign's own root | per campaign |
+| `baseline_from` | str \| list[str] \| None | None | the root is scored by a baseline eval | per campaign |
+| `lineage_history` | bool | false | the proposer sees no history of earlier nodes on the lineage | true |
+| `near_miss_repair` | bool | false | a child always starts from its parent | true |
+| `self_contrast_traces` | bool | false | no passing/failing trace pairs in the analyze prompt | true |
+| `failing_claimed_traces` | bool | false | no failing claimed-task trace block in the analyze prompt | true |
+| `teacher_corpus` | str \| None | None | no teacher traces | per campaign |
+| `teacher_sources` | `"self"` \| `"all"` | `self` | read only with `teacher_corpus` | per campaign |
+| `teacher_exclude` | list[str] \| None | None | none | per campaign |
+| `prompt_dir` | str \| None | None | the built-in prompt templates | per campaign |
+| `proposer_sandbox` | bool | false | proposer stages run unsandboxed | true |
+| `sandbox_hide_paths` | list[str] | [] | none (read only with `proposer_sandbox`) | per host: the benchmark tree and results |
+| `sandbox_strip_globs` | list[str] | [] | none (read only with `proposer_sandbox`) | per host |
+| `skill_rate` | float \| None | None | no skill/code/env lane split | per campaign |
+| `env_rate` | float \| None | None | no env lane | per campaign |
+| `env_target` | str \| None | None | none | per campaign |
+| `env_target_doc` | str \| None | None | none | per campaign |
+| `code_theme` | str \| None | None | none | per campaign |
+| `code_trace` | str \| None | None | none | per campaign |
+
 ## Suggested progression
 
 ### Plumbing smoke
