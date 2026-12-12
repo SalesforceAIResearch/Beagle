@@ -38,6 +38,17 @@ def _identity(task: str) -> str:
     return str(task)
 
 
+def skill_root() -> str:
+    """The evolvee directory that holds its skills and the lineage files: the first configured
+    skill-path marker that names a relative directory (``skill_path_markers``, e.g.
+    ``memory/``), else "" (the checkout root)."""
+    from . import generalization
+    for marker in generalization._surface_paths("DARWINX_GATE_SKILL_PATH_MARKERS", ()):
+        if marker.endswith("/") and not marker.startswith("/") and marker.strip("/"):
+            return marker.strip("/")
+    return ""
+
+
 def show_at(repo: str | Path, ref: str, rel: str) -> str | None:
     """``git show ref:rel``; None when the commit has no such file."""
     proc = subprocess.run(["git", "-C", str(repo), "show", f"{ref}:{rel}"], capture_output=True, text=True,

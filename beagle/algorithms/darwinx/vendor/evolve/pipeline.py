@@ -2491,7 +2491,9 @@ class SelfEvolvePipeline:
         adaptive_mode = (
             self.cfg.adaptive_subset_enabled and self.cfg.subset_label == "full"
         )
-        if self.cfg.baseline_logs:
+        if self.cfg.baseline_from and self.parent_node.parent_id is None and not adaptive_mode:
+            result = self._baseline_from_result(self.cfg.baseline_from)          # R30
+        elif self.cfg.baseline_logs:
             self.log.info("using --baseline-logs %s as parent score", self.cfg.baseline_logs)
             result = eval_runner.parse_existing_result_dir(self.cfg.baseline_logs)
             # If the user provided a full-benchmark baseline but is running on
@@ -2579,7 +2581,8 @@ class SelfEvolvePipeline:
                 node_id=self.parent_node.id,
                 eval_kind="subset_final",
                 result=result,
-                metadata={"basis": "baseline_subset"},
+                metadata={"basis": "baseline_from" if getattr(result, "baseline_from", None)
+                          else "baseline_subset"},
             )
             result_for_pool = result
 
@@ -2614,7 +2617,118 @@ class SelfEvolvePipeline:
         # works.md written by _create_child_node and aren't touched here.
         if self.parent_node.parent_id is None:
             self._write_root_works_md(self.parent_node, pending=False)
+        if self.cfg.infra_abort_rate is not None:
+            self._abort_if_infra_rate(result_for_pool)
         self._populate_passing_pool(result=result_for_pool)
+
+    def _baseline_from_result(self, jobs) -> eval_runner.EvalResult:
+        """R30: the root's baseline eval from a stored k-sample job; nothing is run.
+
+        Checked again here (commit, task set, k, infra; the launcher also checked the
+        protocol). Raises BaselineFromError on any mismatch.
+        """
+        from beagle.algorithms.darwinx import baseline_from as bf
+        tasks = [str(t) for t in (self.cfg.subset_tasks or [])]
+        k = max(1, int(getattr(self.cfg, "mini_eval_k_samples", 1) or 1))
+        repo = str(self.worktree.monet_dir) if self.__dict__.get("worktree") else \
+            str(getattr(self.cfg, "repo_root", "") or "") or None       # R56: bookkeeping parent
+        for line in bf.check(jobs, root_sha=self.parent_node.commit_sha or "", tasks=tasks, k=k,
+                             repo=repo, hooks=self.hooks,
+                             bookkeeping=self._lineage_files().is_bookkeeping):
+            self.log.info("%s", line)
+        if bf.is_multi(jobs):
+            # R43: one job_log_path for the root's eval row: the panel's samples, linked.
+            job = str(bf.combined_job(jobs, tasks, Path(self.campaign_dir) / "baseline_from_job",
+                                      self.hooks))
+            self.log.info("baseline_from: combined %d jobs into %s", len(jobs), job)
+        else:
+            job = str(jobs)
+        result = eval_runner._build_eval_result(
+            bf.eval_raw(job, tasks=tasks, k=k, hooks=self.hooks), Path(job),
+            subset=f"full@avg{k}", task_names=tasks,
+        )
+        result.baseline_from = job
+        self.log.info("root %s scored from baseline_from %s; no baseline job started",
+                      self.parent_node.id, job)
+        return result
+
+    def _infra_sample_rows(self, result) -> list[dict]:
+        """Sample rows from the on-disk run.json, before absorption collapses them.
+
+        ``result.raw`` is the post-absorption aggregate (one row per task, INFRA
+        trials already removed). The gate has to see the trials that were run.
+        """
+        job = getattr(result, "job_dir", None)
+        if job:
+            path = Path(job) / "run.json"
+            if path.is_file():
+                try:
+                    raw = json.loads(path.read_text())
+                except (OSError, json.JSONDecodeError):
+                    raw = {}
+                rows = raw.get("per_task_results") if isinstance(raw, dict) else None
+                if rows:
+                    return list(rows)
+            # R48: a job without per-sample run.json rows (a baseline_from list's combined dir,
+            # an evaluate run dir): one row per sample, INFRA when the benchmark voids it.
+            samples = self._sample_dir_rows(Path(job))
+            if samples:
+                return samples
+        return list((getattr(result, "raw", None) or {}).get("per_task_results") or [])
+
+    def _sample_dir_rows(self, job: Path) -> list[dict]:
+        """R48: one row per sample of ``job`` (``hooks.sample_scores(samples=True)``): an
+        ``INFRA:`` row for a void sample, else its score. [] when the hook reads nothing."""
+        try:
+            got = self.hooks.sample_scores(job, samples=True) or {}
+        except Exception as exc:  # noqa: BLE001 — no rows: the caller falls back
+            self.log.warning("sample_scores(%s) failed: %s", job, exc)
+            return []
+        rows: list[dict] = []
+        for task, samples in got.items():
+            for s in samples or []:
+                if not isinstance(s, dict):
+                    continue
+                name = str(s.get("sample") or task)
+                if s.get("void"):
+                    rows.append({"task_id": name, "reward": None, "error": f"INFRA: {s['void']}"})
+                elif s.get("score") is None:
+                    rows.append({"task_id": name, "reward": None, "error": "INFRA: no score"})
+                else:
+                    rows.append({"task_id": name, "reward": float(s["score"]), "error": None})
+        return rows
+
+    def _abort_if_infra_rate(self, result) -> None:
+        """``infra_abort_rate``: stop before propose when more than that share of the baseline
+        samples are INFRA. Called only when the field is set."""
+        limit = float(self.cfg.infra_abort_rate)
+        rows = self._infra_sample_rows(result)
+        if not rows:
+            return
+        infra: list[tuple[str, str]] = []
+        for row in rows:
+            err = str(row.get("error") or "").strip()
+            if err.startswith("INFRA") or (row.get("reward") is None and err):
+                infra.append((str(row.get("task_id") or "?"), err[:400]))
+        ratio = len(infra) / len(rows)
+        self.log.info(
+            "baseline INFRA rate %.0f%% (%d/%d samples), abort above %.0f%%",
+            100 * ratio, len(infra), len(rows), 100 * limit,
+        )
+        if ratio <= limit:
+            return
+        reason = f"INFRA rate {100 * ratio:.0f}%"
+        body = "\n".join([reason] + [f"- {tid}: {err}" for tid, err in infra]) + "\n"
+        for node in (self.__dict__.get("child_node"), self.parent_node):
+            if node is None:
+                continue
+            path = getattr(node, "effort_md_path", None) or getattr(node, "works_md_path", None)
+            if not path:
+                continue
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write("\n" + body)
+            tree.update_node(self.conn, node.id, status="failed")
+        raise RuntimeError(reason)
 
     def _populate_passing_pool(self, result: eval_runner.EvalResult | None = None) -> None:
         """Fill self.passing_for_canary (Layer-3 canary picker) = parent solves
@@ -2738,6 +2852,22 @@ class SelfEvolvePipeline:
             # `try_claim_tasks` preserves input order, but re-sort defensively
             # in case a future refactor changes that contract.
             return self._sort_by_repair_value(claimed)
+        if self.cfg.claim_active_failing_only:
+            active = self._active_tasks()
+            if active:
+                # R70 (claim_active_failing_only): claimed = active tasks with >= 1 failing parent
+                # sample, in config order; fewer than n_failure_tasks claims fewer. Never a canary or
+                # any other non-active task.
+                failing, passing = [], []
+                for task in active:
+                    scores = self._parent_ksample_scores(task)[0]
+                    (failing if any(v <= 0.99 for v in scores) else passing).append(task)
+                self.log.info("claim from active tasks only: failing %s; no failing parent sample %s",
+                              failing or "-", passing or "-")
+                return tree.try_claim_tasks(
+                    self.conn, campaign=self.cfg.campaign, subset=self.cfg.subset_label,
+                    candidate_tasks=failing, k=self.cfg.n_failure_tasks,
+                    pipeline_id=self.pipeline_id, parent_id=self.parent_node.id)
         subset_filter = self.cfg.subset_tasks or None
         return pool.pick_and_claim(
             self.conn,
@@ -2749,9 +2879,31 @@ class SelfEvolvePipeline:
             parent_id=self.parent_node.id,
         )
 
+    def _active_tasks(self) -> list[str]:
+        """R70: the active tasks (``benchmark.options.priority_tasks``, which the launcher passes
+        as DARWINX_EVAL_PRIORITY_TASKS; matched as the claim pool matches them, in that order)
+        of this run's subset, canaries left out. [] unless ``claim_active_failing_only``."""
+        if not self.cfg.claim_active_failing_only:
+            return []
+        needles = pool._priority_substrings()
+        subset = [str(t) for t in (self.cfg.subset_tasks or [])]
+        canaries = {str(t) for t in (self.cfg.guard_canary_tasks or [])}
+        out: list[str] = []
+        for needle in needles:
+            out += [t for t in subset if needle in t.lower() and t not in out and t not in canaries]
+        return out
+
+    def _unclaimed_active(self) -> list[str]:
+        """R70: active tasks this pipeline did not claim; still in the mini-eval as no-drop rows
+        (canary rows). [] unless ``claim_active_failing_only``."""
+        claimed = set(self.claimed_tasks or [])
+        return [t for t in self._active_tasks() if t not in claimed]
+
     def _phase3_loop(self) -> None:
         assert self.parent_node and self.child_node and self.worktree
         tree.update_pipeline(self.conn, self.pipeline_id, status="evolving")
+        if self.cfg.gate_basis == "task_mean":
+            self._ensure_parent_topup()
 
         self.claimed_tasks = self._acquire_claimed_tasks()
         if not self.claimed_tasks:
@@ -3739,6 +3891,7 @@ class SelfEvolvePipeline:
         from .gate_units import canary_holds, escalation_unreachable, format_mean, pass_and_partial
         self._pooled_parent = {}                   # R63: task -> parent scores incl. resamples
         self._suspect_lines = []
+        self._gate_jobs = []                       # R61: (side, job dir) of the extra draws
         margin = _regression_margin()
         extra = self._canary_escalate_k()
         if self.cfg.rerun_allzero_parent_min is not None:
@@ -3877,6 +4030,135 @@ class SelfEvolvePipeline:
             return None
         return sum(1 for value in scores if value > PASS_ABOVE), len(scores)
 
+    # ── parent top-up (gate_basis: task_mean) ────────────────────────────────────────────
+
+    def _topup_targets(self) -> list[str]:
+        """Priority claims and pinned canaries that need a parent k-rate. The priority tasks are
+        the subset tasks matching ``pool._priority_substrings`` (as R70's active tasks are)."""
+        needles = pool._priority_substrings()
+        subset = [str(task) for task in (self.cfg.subset_tasks or [])]
+        priority = [task for task in subset if any(needle in task.lower() for needle in needles)]
+        canaries = [str(task) for task in (self.cfg.guard_canary_tasks or [])]
+        return list(dict.fromkeys(priority + canaries))
+
+    def _record_parent_failures(self, counts: dict[str, tuple[int, int]]) -> None:
+        """Make a measured, unsolved priority task claimable on the parent.
+
+        Canaries are not added. The subset_final job path stays put; only the
+        unsolved and partial lists grow.
+        """
+        if self.parent_node is None:
+            return
+        canaries = set(self.cfg.guard_canary_tasks or [])
+        ev = tree.node_search_eval(
+            self.conn, campaign=self.cfg.campaign, node_id=self.parent_node.id,
+        )
+        if ev is None:
+            return
+        unsolved = list(ev.unsolved_tasks)
+        partial = list(ev.partially_solved_tasks)
+        changed = False
+        for task, (passes, n) in counts.items():
+            if n <= 0 or passes >= n or task in canaries:
+                continue
+            if passes == 0:
+                if task not in unsolved:
+                    unsolved.append(task)
+                    changed = True
+            elif task not in partial:
+                partial.append(task)
+                changed = True
+        if not changed:
+            return
+        with tree.transaction(self.conn):
+            self.conn.execute(
+                "UPDATE node_evals SET unsolved_tasks_json = ?, "
+                "partially_solved_tasks_json = ? WHERE id = ?",
+                (json.dumps(unsolved), json.dumps(partial), ev.id),
+            )
+
+    def _ensure_parent_topup(self) -> None:
+        """Draw k samples on the parent commit where a parent k-rate is missing.
+
+        The job is stored on the parent node as a mini_eval node eval, where
+        ``_parent_ksample_scores`` finds it for the claimed-win gate and the canary
+        floor. A single draw is not a rate, and a missing rate is not treated as a win.
+        The parent commit is evaluated in a throwaway worktree (``_parent_eval_dir``).
+        """
+        from .gate_units import PASS_ABOVE
+        targets = self._topup_targets()
+        counts: dict[str, tuple[int, int]] = {}
+        missing: list[str] = []
+        for task in targets:
+            counted = self._parent_sample_counts(task)
+            if counted is not None and counted[1] >= 2:
+                counts[task] = counted
+            else:
+                missing.append(task)
+        if not missing:
+            parts = [
+                f"{task} {counts[task][0]}/{counts[task][1]}"
+                for task in targets if task in counts
+            ]
+            self.log.info(
+                "parent top-up: already stored %s on %s",
+                " ".join(parts), self.parent_node.id,
+            )
+            self._record_parent_failures(counts)
+            return
+        k = max(2, int(self.cfg.mini_eval_k_samples))
+        sha = self.parent_node.commit_sha or ""
+        if not sha:
+            raise RuntimeError("parent top-up: parent commit is empty")
+        self.log.info(
+            "parent top-up: measuring %s at k=%d on %s commit %s",
+            " ".join(missing), k, self.parent_node.id, sha[:12],
+        )
+        with self._parent_eval_dir(sha) as box:
+            result = self._run_mini_eval(
+                missing, iteration=0, _k_override=k, _job_suffix="_parent_topup", _cwd=box,
+            )
+        scores_of = self._job_scores(getattr(result, "job_dir", None))
+        parts: list[str] = []
+        rewards: dict[str, float] = {}
+        solved: list[str] = []
+        unsolved: list[str] = []
+        n_trials = 0
+        for task in missing:
+            scores = scores_of.get(task) or []
+            if len(scores) < k:
+                raise RuntimeError(
+                    f"parent top-up: {task} has {len(scores)} samples at {result.job_dir}"
+                )
+            passes, n = sum(1 for value in scores if value > PASS_ABOVE), len(scores)
+            counts[task] = (passes, n)
+            n_trials += n
+            rewards[task] = passes / n
+            parts.append(f"{task} {passes}/{n}")
+            (solved if passes == n else unsolved).append(task)
+        tree.upsert_node_eval(
+            self.conn,
+            campaign=self.cfg.campaign,
+            node_id=self.parent_node.id,
+            eval_kind="mini_eval",
+            subset_label=self.cfg.subset_label,
+            task_names=list(missing),
+            n_trials=n_trials,
+            n_errors=int(getattr(result, "n_errors", 0) or 0),
+            score=(sum(rewards.values()) / len(rewards)) if rewards else 0.0,
+            job_log_path=str(result.job_dir),
+            solved_tasks=solved,
+            unsolved_tasks=unsolved,
+            task_rewards=rewards,
+            source_pipeline_id=f"{self.pipeline_id}-parent-topup",
+            metadata={"basis": "parent_topup", "k": k, "commit": sha},
+        )
+        self.log.info(
+            "parent top-up: %s k=%d on %s commit %s job %s",
+            " ".join(parts), k, self.parent_node.id, sha[:12], result.job_dir,
+        )
+        self._record_parent_failures(counts)
+
     def _infra_signals(self, job, tasks) -> dict[str, list[str]]:
         """``<sample dir> <kind>`` for every sample dir of ``tasks`` under ``job`` that the
         benchmark's ``classify_infra`` hook flags. A sample dir is named ``<task>`` or
@@ -3951,6 +4233,8 @@ class SelfEvolvePipeline:
             rerun = self._run_mini_eval(list(suspects), iteration=iteration, _k_override=k,
                                         _job_suffix=suffix)
             rerun_scores = self._job_scores(getattr(rerun, "job_dir", None))
+            if getattr(rerun, "job_dir", None):
+                self.__dict__.setdefault("_gate_jobs", []).append(("child", str(rerun.job_dir)))
         except Exception as exc:  # noqa: BLE001 — the zeros stand
             self.log.warning("suspected infra re-run failed: %s", exc)
             rerun_scores = {}
@@ -4082,6 +4366,11 @@ class SelfEvolvePipeline:
             fp = pool.submit(parent) if parent_tasks else None
             drawn = fc.result()
             parent_drawn = fp.result() if fp is not None else None
+        gate_jobs = self.__dict__.setdefault("_gate_jobs", [])                # R61
+        if getattr(drawn, "job_dir", None):
+            gate_jobs.append(("child", str(drawn.job_dir)))
+        if getattr(parent_drawn, "job_dir", None):
+            gate_jobs.append(("parent", str(parent_drawn.job_dir)))
         node_scores_of = self._job_scores(node_job)
         drawn_scores = self._job_scores(getattr(drawn, "job_dir", None))
         parent_drawn_scores = (self._job_scores(getattr(parent_drawn, "job_dir", None))
@@ -4128,6 +4417,8 @@ class SelfEvolvePipeline:
                     role = "claimed+canary"
                 elif task in self.claimed_tasks:
                     role = "claimed"
+                elif task in self._unclaimed_active():
+                    role = "active-unclaimed"                             # R70
                 else:
                     role = "canary"
                 note = (outcome.escalation_notes or {}).get(task)
@@ -4144,10 +4435,64 @@ class SelfEvolvePipeline:
                     f"child_rate={format_rate(child)} parent_k_rate={format_rate(parent)} "
                     f"source={source}"
                 )
+            # R61: the extra child / parent jobs the gate pooled (R58 escalation, R66 re-run),
+            # what gate_recompute reads back.
+            lines += [f"job {side} {path}" for side, path in self.__dict__.get("_gate_jobs") or []]
+            lines += self._suspicious_zero_lines(outcome.mini_eval_job_dir, tasks)   # R62
             lines += list(self.__dict__.get("_suspect_lines") or [])          # R66
             self._write_stage(f"iter_{i}_gate.txt", "\n".join(lines))
         except Exception as exc:  # noqa: BLE001
             self.log.warning("gate record not written: %s", exc)
+
+    #: R62: a 0.0 sample of a task whose parent mean is at least this is listed.
+    SUSPICIOUS_PARENT_MEAN = 0.8
+
+    def _suspicious_zero_lines(self, job, tasks) -> list[str]:
+        """R62: the suspicious-zeros table of the mini-eval job: every 0.0 sample of ``tasks``
+        whose parent mean is >= 0.8, with the benchmark's ``classify_infra`` verdict for its
+        sample dir (``_infra_signals``), else "unexplained zero". The rows are kept for
+        TASKS.json. Report only: never stops the gate record, never changes a score."""
+        from .gate_units import pass_and_partial
+        self._zero_rows = []
+        if not job:
+            return []
+        try:
+            samples = self.hooks.sample_scores(job, samples=True) or {}
+            rows = []
+            for task in dict.fromkeys(str(t) for t in tasks or []):
+                zeros = [s for s in samples.get(task) or [] if isinstance(s, dict) and not s.get("void")
+                         and s.get("score") is not None and float(s["score"]) <= 1e-9]
+                if not zeros:
+                    continue
+                parent = self._parent_ksample_scores(task)[0]
+                parent_mean = pass_and_partial(parent)[1] if parent else None
+                if parent_mean is None or parent_mean < self.SUSPICIOUS_PARENT_MEAN:
+                    continue
+                kinds = {}
+                for entry in self._infra_signals(job, [task]).get(task) or []:
+                    name, _, kind = entry.partition(" ")
+                    kinds[name] = kind
+                for s in zeros:
+                    sample = str(s.get("sample") or "?")
+                    kind = kinds.get(sample)
+                    signals = [str(x) for x in s.get("signals") or []]          # display only
+                    rows.append({"task": task, "sample": sample, "parent_mean": round(float(parent_mean), 3),
+                                 "verdict": f"infra: {kind}" if kind else "unexplained zero",
+                                 **({"signals": signals} if signals else {})})
+            self._zero_rows = rows
+            if not rows:
+                out = ["suspicious zeros: none"]
+            else:
+                out = [(f"suspicious zeros: {len(rows)} (0.0 on a task with parent mean >= "
+                        f"{self.SUSPICIOUS_PARENT_MEAN})")]
+                out += [f"zero {r['sample']} parent_mean={r['parent_mean']:.2f} -> {r['verdict']}"
+                        + "".join(f" [{k} (display only)]" for k in r.get("signals") or [])
+                        for r in rows]
+        except Exception as exc:  # noqa: BLE001 — report only
+            out = [f"suspicious zeros: not computed ({type(exc).__name__}: {exc})"]
+        for line in out:
+            self.log.info("[gate] %s", line)
+        return out
 
     def _qd_accept_as_specialist(self, outcome: "IterationOutcome") -> bool:
         """QD (DARWINX_GATE_QD_ARCHIVE): keep a variant that CRACKS a claimed task the
@@ -4756,6 +5101,21 @@ class SelfEvolvePipeline:
         # beyond the legacy 3 guards (~3.5% coverage of the ~84 non-claimed
         # tasks, far too thin to catch broad/partial regressions). The picker is
         # already domain-stratified for k>1.
+        if self.cfg.guard_canary_tasks:
+            pinned = [
+                task for task in (self.cfg.guard_canary_tasks or [])
+                if task and task not in set(self.claimed_tasks)
+            ]
+            if pinned:
+                # guard_canary_tasks: a fixed canary panel (claimed tasks left out), capped at the
+                # guard count. R70 (claim_active_failing_only) adds the unclaimed active tasks to it.
+                eff_k = _guard_count(default=self.cfg.guard_canary_count)
+                chosen = pinned[:eff_k] if eff_k else []
+                self.log.info("guard canaries pinned: %s", chosen)
+                unclaimed = [t for t in self._unclaimed_active() if t not in chosen]
+                if unclaimed:                 # R70: gated as canary rows (the canary floor)
+                    self.log.info("active tasks not claimed (no-drop rows): %s", unclaimed)
+                return chosen + unclaimed
         eff_k = _guard_count(default=self.cfg.guard_canary_count)
         # Hybrid guard selection: target the claimed cluster's siblings (most
         # collateral-likely) + domain-spread; broaden to pure spread when the
@@ -5709,10 +6069,8 @@ class SelfEvolvePipeline:
         """The evolvee directory that holds its skills and the lineage files: the first configured
         skill-path marker that names a relative directory (``skill_path_markers``, e.g.
         ``memory/``), else "" (the checkout root)."""
-        for marker in generalization._surface_paths("DARWINX_GATE_SKILL_PATH_MARKERS", ()):
-            if marker.endswith("/") and not marker.startswith("/") and marker.strip("/"):
-                return marker.strip("/")
-        return ""
+        from .lineage_files import skill_root
+        return skill_root()
 
     def _skill_pathspec(self) -> str:
         """git pathspec of the evolvee's skill files (the lineage-history and repair diffs)."""
@@ -6013,6 +6371,7 @@ class SelfEvolvePipeline:
                                   skill_pathspec=self._skill_pathspec(),
                                   exclude=[getattr(getattr(self, "child_node", None), "id", "")],
                                   hide=hidden, mark=canaries,             # R68: canaries' numbers only
+                                  recompute_rows=self._recompute_rows(),  # R61/R68 (task_mean)
                                   mask=lambda text: lh.mask_task_ids(text, known))
             text, shown = lh.render(attempts, same_parent_commit=str(self.parent_node.commit_sha or ""))
             task_rows = [(str(t), "active") for t in (self.claimed_tasks or []) if str(t) not in hidden]
@@ -6028,6 +6387,19 @@ class SelfEvolvePipeline:
         self._lineage_history_text, self._lineage_history_nodes = text, shown
         self._lineage_history_attempts = lh.order(attempts, str(self.parent_node.commit_sha or ""))[:shown]
         self.log.info("lineage history: %d node(s), %d chars (root %s)", shown, len(text), root_commit[:12])
+
+    def _recompute_rows(self):
+        """R61/R68: the merged gate rows (mini-eval + the escalation jobs its gate record names,
+        void samples left out) and the ``iter_<i>_gate.recomputed.txt`` verdict for the lineage
+        history and the repair table: ``gate_recompute.recompute_rows`` on the benchmark's
+        ``sample_scores``. Only under gate_basis=task_mean (its gate record names those jobs);
+        otherwise None (the mini-eval rows)."""
+        if self.cfg.gate_basis != "task_mean":
+            return None
+        from functools import partial
+
+        from . import gate_recompute
+        return partial(gate_recompute.recompute_rows, sample_scores=self.hooks.sample_scores)
 
     def _repair_panel(self) -> list[str] | None:
         """This run's active and canary tasks (None when the config names neither)."""
@@ -6049,7 +6421,8 @@ class SelfEvolvePipeline:
                 tol_of=lambda parent: claim_tolerance(parent, mode), margin=_regression_margin(),
                 sample_scores=self._job_scores,
                 exclude=[getattr(self.child_node, "id", "")],
-                panel=self._repair_panel())        # R52-2 addendum
+                panel=self._repair_panel(),        # R52-2 addendum
+                recompute_rows=self._recompute_rows())                     # R61/R68 (task_mean)
         except Exception as exc:  # noqa: BLE001
             self.log.warning("repair plan unreadable: %s", exc)
             return None
@@ -6719,6 +7092,12 @@ class SelfEvolvePipeline:
                 results_root=self._results_root(), root_commit=root_commit, repo=monet)
             if not body:
                 return
+            tasks_of = body.get("tasks") if isinstance(body, dict) else None
+            if isinstance(tasks_of, dict):
+                for row in self.__dict__.get("_zero_rows") or []:             # R62: per sample
+                    entry = tasks_of.get(row["task"])
+                    if isinstance(entry, dict):
+                        entry.setdefault("suspicious_zeros", []).append(dict(row))
             text = json.dumps(body, indent=2, sort_keys=True) + "\n"
             paths = [Path(self.cfg.reports_root) / "TASKS.json"]
             if root_commit:

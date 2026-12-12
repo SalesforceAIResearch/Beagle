@@ -12,6 +12,7 @@
   stubbed, returning what it would store.
 * commit 4: ``FakeHooks.sample_scores(..., samples=True)`` gives per-sample rows; ``run_iteration``
   takes ``hooks=`` (an EvolveHooks subclass with lint / trace methods) and ``diff=``.
+* commit 5: :class:`RunIdentityHooks` (FakeHooks + ``run_identity`` for ``baseline_from``).
 * lineage helpers (commit 3): :func:`git`, :func:`skill_repo`, :func:`commit` and
   :func:`lineage_pipe` -- an evolvee git repo whose skills live under ``memory/`` and a bare
   pipeline on it with the lineage fields given per test.
@@ -76,6 +77,33 @@ class FakeHooks(EvolveHooks):
     def base_task_id(self, task_id):
         """``073__s4`` -> ``073`` (one score file per sample, named ``<task>__s<n>``)."""
         return str(task_id).split("__s", 1)[0]
+
+
+class RunIdentityHooks(FakeHooks):
+    """FakeHooks plus ``run_identity`` (commit 5, ``baseline_from``): a job's commit from the
+    ``HEAD=`` of ``native/evolvee_checkout.txt`` and a protocol line over a fixed list of
+    benchmark options, as a benchmark plugin supplies them."""
+
+    PROTOCOL_KEYS = ("model", "thinking", "max_steps", "agent")
+
+    def run_identity(self, *, job_dir=None, config=None):
+        out: dict[str, str] = {}
+        if job_dir is not None:
+            import re
+            try:
+                text = (Path(job_dir) / "native" / "evolvee_checkout.txt").read_text()
+            except OSError:
+                text = ""
+            match = re.search(r"HEAD=([0-9a-f]{7,40})", text)
+            if match:
+                out["commit"] = match.group(1)
+        if config is not None:
+            options = ((config.get("benchmark") or {}).get("options")) or {}
+            out["protocol"] = "protocol " + " ".join(
+                [f"run_model={(config.get('model') or {}).get('name')}",
+                 f"harness={(config.get('agent') or {}).get('name')}"]
+                + [f"{key}={options.get(key)}" for key in self.PROTOCOL_KEYS])
+        return out
 
 
 def job(root: Path, scores: dict[str, list[float]]) -> Path:

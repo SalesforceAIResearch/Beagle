@@ -32,7 +32,8 @@ the case.
   run unstubbed; this pipeline's mini-eval claimed rewards are real rows in a sqlite DB.
 
 ``cfg`` is a SimpleNamespace built from PipelineConfig's *declared* defaults (fields with a plain
-default; factories and required fields get fixed fake values) overlaid with the case's inputs. So a
+default, and bare ``list``/``dict`` factories at their empty value; other factories and required
+fields get fixed fake values) overlaid with the case's inputs. So a
 field added later is exercised at its declared default by the replay, with no per-field stub.
 PipelineConfig itself is never instantiated (its factories read run config and env).
 
@@ -205,9 +206,13 @@ _RESOLVER_KEYS = {
 
 
 def declared_defaults(pl: Any) -> dict[str, Any]:
-    """Every PipelineConfig field that declares a plain default, at that default."""
-    return {f.name: f.default for f in dataclasses.fields(pl.PipelineConfig)
-            if f.default is not dataclasses.MISSING}
+    """Every PipelineConfig field that declares a plain default, at that default, plus every
+    field declared with a bare ``list`` / ``dict`` factory (e.g. guard_canary_tasks), empty."""
+    out = {f.name: f.default_factory() for f in dataclasses.fields(pl.PipelineConfig)
+           if f.default_factory in (list, dict)}
+    out.update({f.name: f.default for f in dataclasses.fields(pl.PipelineConfig)
+                if f.default is not dataclasses.MISSING})
+    return out
 
 
 def _cfg(inp: dict) -> SimpleNamespace:

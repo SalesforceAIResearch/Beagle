@@ -54,6 +54,13 @@ def test_every_default_is_a_noop_or_identity(tmp_path: Path) -> None:
         assert h.proposer_traces(block, task="t-1") == ""
     assert h.env_gate(tmp_path, tmp_path / "env") is None
     assert h.base_task_id("t-1__sample3") == "t-1__sample3"
+    assert h.run_identity(job_dir=tmp_path) == {} and h.run_identity(config={"model": {}}) == {}
+
+
+def test_run_identity_takes_keyword_arguments_only(tmp_path: Path) -> None:
+    import pytest
+    with pytest.raises(TypeError):
+        EvolveHooks().run_identity(tmp_path)  # type: ignore[misc]
 
 
 def test_a_subclass_override_is_reached_through_evolve_hooks() -> None:

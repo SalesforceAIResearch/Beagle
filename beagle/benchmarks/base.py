@@ -448,6 +448,19 @@ class EvolveHooks:
         """The task a sample or variant id belongs to (OSWorld-V2 plugin: ``seen.base_task``)."""
         return task_id
 
+    def run_identity(self, *, job_dir: str | Path | None = None,
+                     config: dict | None = None) -> dict[str, str]:
+        """What a stored eval job ran, for DarwinX ``baseline_from`` (OSWorld-V2 plugin:
+        ``baseline_from.job_commit`` / ``protocol_line``).
+
+        Given ``job_dir``: ``commit``, the evolvee commit the job ran (OSWorld-V2 plugin: the
+        ``HEAD=`` of ``native/evolvee_checkout.txt``). Given ``config`` (a run config dict: a job's
+        ``run.beagle.json`` ``config``, or the campaign's RunConfig dumped): ``protocol``, the line
+        a stored job must share with the campaign byte for byte. A key left out gets DarwinX's
+        generic answer: the commit from the job config's ``agent.source.ref``; the protocol from
+        the model, the agent and every scalar benchmark option."""
+        return {}
+
 
 class Benchmark(ABC):
     """The per-benchmark integration object registered in the benchmark factory.
