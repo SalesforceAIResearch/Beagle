@@ -10,6 +10,8 @@
   git, DB writes, archiving) plus the mini-eval job and the parent samples given per test.
 * :func:`finalize`: ``_finalize`` on a fixed avg@k panel, with the eval and the tree writes
   stubbed, returning what it would store.
+* commit 4: ``FakeHooks.sample_scores(..., samples=True)`` gives per-sample rows; ``run_iteration``
+  takes ``hooks=`` (an EvolveHooks subclass with lint / trace methods) and ``diff=``.
 * lineage helpers (commit 3): :func:`git`, :func:`skill_repo`, :func:`commit` and
   :func:`lineage_pipe` -- an evolvee git repo whose skills live under ``memory/`` and a bare
   pipeline on it with the lineage fields given per test.
@@ -39,9 +41,11 @@ class FakeHooks(EvolveHooks):
     def __init__(self) -> None:
         self.classified: list[str] = []
 
-    def sample_scores(self, job_dir):
+    def sample_scores(self, job_dir, *, samples=False):
+        """Rewards per task; with ``samples`` one dict per sample (commit 4): its ``traj.jsonl``
+        as the trace, ``infra.json`` -> void, ``crash.json`` -> an agent crash."""
         root = Path(job_dir)
-        out: dict[str, list[float]] = {}
+        out: dict[str, list] = {}
         if not root.is_dir():
             return out
         for path in sorted(root.rglob("result.txt")):
@@ -51,7 +55,15 @@ class FakeHooks(EvolveHooks):
                 value = float(path.read_text().split()[0])
             except (OSError, ValueError, IndexError):
                 continue
-            out.setdefault(path.parent.name.split("__s", 1)[0], []).append(value)
+            task = path.parent.name.split("__s", 1)[0]
+            if samples:
+                d = path.parent
+                out.setdefault(task, []).append({
+                    "sample": d.name, "score": value, "trace": str(d / "traj.jsonl"),
+                    "void": "infra.json" if (d / "infra.json").is_file() else None,
+                    "crash": (d / "crash.json").is_file()})
+            else:
+                out.setdefault(task, []).append(value)
         return out
 
     def classify_infra(self, sample_dir):
@@ -78,7 +90,12 @@ def job(root: Path, scores: dict[str, list[float]]) -> Path:
 
 def cfg(**overrides) -> SimpleNamespace:
     """PipelineConfig's declared defaults (as the golden harness builds them), task_mean on."""
-    values = {**harness.declared_defaults(pipeline), **harness._UNDECLARED, "gate_basis": "task_mean"}
+    import dataclasses
+    # Fields declared with a list/dict factory (e.g. guard_canary_tasks), at their empty default.
+    factories = {f.name: f.default_factory() for f in dataclasses.fields(pipeline.PipelineConfig)
+                 if f.default_factory in (list, dict)}
+    values = {**factories, **harness.declared_defaults(pipeline), **harness._UNDECLARED,
+              "gate_basis": "task_mean"}
     values.update(overrides)
     return SimpleNamespace(**values)
 
@@ -116,7 +133,7 @@ def run_iteration(tmp_path: Path, monkeypatch, *, claimed: dict[str, list[float]
                   canaries: dict[str, list[float]], parent: dict[str, list[float]],
                   extra_child: dict[str, list[float]] | None = None, parent_extra: float = 0.9,
                   rerun: dict[str, list[float]] | None = None, concurrent: bool = False,
-                  **cfg_overrides):
+                  hooks=None, diff: str | None = None, **cfg_overrides):
     """One iteration whose mini-eval drew ``claimed`` + ``canaries``; returns (outcome, pipe, rec).
 
     ``parent``: the parent's stored k samples per task (``_parent_ksample_scores``; pooled
@@ -137,7 +154,7 @@ def run_iteration(tmp_path: Path, monkeypatch, *, claimed: dict[str, list[float]
     p = harness._pipeline(m, inp, tmp_path)
     p.cfg = cfg(**{**{k: getattr(p.cfg, k) for k in vars(p.cfg)}, "gate_basis": "task_mean",
                    **cfg_overrides})
-    p._hooks = FakeHooks()
+    p._hooks = hooks if hooks is not None else FakeHooks()
     p.parent_node.parent_id = None
 
     def mini_eval(tasks, *, iteration, _k_override=None, _job_suffix="", _cwd=None):
@@ -170,7 +187,7 @@ def run_iteration(tmp_path: Path, monkeypatch, *, claimed: dict[str, list[float]
     try:
         patch.set(pipeline.worktree, "head_sha", lambda *a, **k: "pre")
         patch.set(pipeline.worktree, "commits_since", lambda *a, **k: ["c1"])
-        patch.set(pipeline.worktree, "diff_against", lambda *a, **k: CODE_DIFF)
+        patch.set(pipeline.worktree, "diff_against", lambda *a, **k: diff if diff is not None else CODE_DIFF)
         patch.set(pipeline.worktree, "reset_to", lambda *a, **k: None)
         patch.set(pipeline.meta_agent, "run",
                   lambda *a, **k: SimpleNamespace(error=None, text="## Plan\n\n" + "step " * 80))
@@ -352,4 +369,234 @@ def lineage_pipe(repo: Path | None, *, claimed=("072",), skill_root: str = "memo
     p.pipeline_id = "p1"
     p.claimed_tasks = list(claimed)
     p._failing_pieces, p._skill_teacher_files, p._skill_teacher_tasks = [], [], []
+    return p
+
+
+# ── prompts (commit 4) ────────────────────────────────────────────────────────
+
+def golden_prompt_inputs(builder: str) -> dict:
+    """The golden ``prompt_<builder>_evolve`` case's inputs (MAIN's analyze/implement prompt)."""
+    from tests.golden import gen_main_golden
+    case = next(c for c in gen_main_golden.prompt_cases() if c["id"] == f"prompt_{builder}_evolve")
+    return dict(case["inputs"])
+
+
+def render(builder: str, tmp_path: Path, *, hooks=None, setup=None, **cfg_overrides) -> str:
+    """The golden evolve prompt for ``builder`` (analyze / implement), rendered with ``hooks``
+    and ``cfg_overrides``; ``setup(p)`` may adjust the pipeline first. With neither, the text is
+    the golden fixture's."""
+    inp = golden_prompt_inputs(builder)
+    m = harness.modules()
+    with harness.case_env(inp.get("config")):
+        p = harness._pipeline(m, inp, Path(tmp_path))
+        try:
+            for key, value in cfg_overrides.items():
+                setattr(p.cfg, key, value)
+            if hooks is not None:
+                p._hooks = hooks
+            if setup is not None:
+                setup(p)
+            if builder == "analyze":
+                return p._render_analyze_prompt(1, Path(inp["input_logs"]))
+            return p._render_implement_prompt(1, Path("/fx/prompts/iter_1_plan.md"), inp["plan_text"])
+        finally:
+            p.conn.close()
+
+
+class LintHooks(FakeHooks):
+    """A benchmark with an edit lint on its skill files (``*/SKILL.md``) and the rules text for it,
+    both built from the same constants:
+
+    1. no ``NGRAM`` consecutive content words from a claimed task's instruction;
+    2. no absolute or home path.
+
+    ``warn_only`` findings: a line naming ``ANCHOR``. ``lint_rules_text`` ends with labelled
+    examples for :data:`EXAMPLE_INSTRUCTION`."""
+
+    NGRAM = 4
+    ANCHOR = "Acme"
+    EXAMPLE_INSTRUCTION = "Export the quarterly sales chart as a PNG into the reports folder"
+    EXAMPLES = (("Violates rule 1", "Export the quarterly sales chart first."),
+                ("Violates rule 2", "Save it under ~/reports/out.png."),
+                ("Complies", "Export a chart through the File menu."),
+                ("Complies", "Save into `<the folder the task names>`."))
+    STOP = frozenset(("a", "an", "the", "and", "or", "of", "to", "in", "on", "at", "by", "for", "from",
+                      "with", "into", "as", "is", "it", "this", "that"))
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lint_calls: list[tuple[str, dict, bool]] = []
+
+    @classmethod
+    def _words(cls, text: str) -> list[str]:
+        import re
+        return [w for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in cls.STOP]
+
+    @classmethod
+    def _grams(cls, text: str) -> set[tuple[str, ...]]:
+        w = cls._words(text)
+        return {tuple(w[i:i + cls.NGRAM]) for i in range(len(w) - cls.NGRAM + 1)}
+
+    def edit_lint(self, diff_text, claimed_instructions, *, warn_only=False):
+        import re
+
+        from beagle.benchmarks.base import LintViolation
+        self.lint_calls.append((diff_text, dict(claimed_instructions), warn_only))
+        out: list = []
+        path = None
+        for raw in diff_text.splitlines():
+            if raw.startswith("+++ b/"):
+                path = raw[6:]
+                continue
+            if not raw.startswith("+") or raw.startswith("+++") or not (path or "").endswith("SKILL.md"):
+                continue
+            line = raw[1:]
+            if warn_only:
+                if self.ANCHOR in line:
+                    out.append(LintViolation("anchor", f"names '{self.ANCHOR}'", path, line))
+                continue
+            for task, text in claimed_instructions.items():
+                for gram in sorted(self._grams(line) & self._grams(text)):
+                    out.append(LintViolation("copy", "copies claimed instruction text", path,
+                                             f"n-gram '{' '.join(gram)}' from claimed task {task}"))
+            for hit in re.findall(r"(?<![\w.])(?:~/|/home/|/tmp/)[^\s`'\"]*", line):
+                out.append(LintViolation("path", "absolute or home path", path, f"path '{hit.rstrip('.')}'"))
+        return out
+
+    def lint_rules_text(self, parent_tree):
+        examples = "\n".join(f"- {label}: `{line}`" for label, line in self.EXAMPLES)
+        return (f"## Skill text rules\n1. No {self.NGRAM} consecutive content words from a claimed task "
+                "instruction.\n2. No absolute or home paths; write `<placeholder>`.\n"
+                f"Examples, for the instruction `{self.EXAMPLE_INSTRUCTION}`:\n{examples}")
+
+
+class TraceHooks(FakeHooks):
+    """A benchmark that renders the proposer trace blocks from what DarwinX picked: one header
+    line per sample (``#### contrast task <t> PASSED|FAILED sample <s> ...``, ``#### task <t>
+    sample <s>``, ``#### teacher <harness> task <t>``, ``#### repair task <t> ...``), records the
+    pieces, and writes trace stats from the pieces. Every call is kept in ``calls``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list[tuple[str, dict]] = []
+
+    @staticmethod
+    def piece(row, **extra) -> dict:
+        return {"task": row[0], "sample": row[1], "score": row[2], "traj": row[3], "included": True, **extra}
+
+    def proposer_traces(self, block, **ctx):
+        self.calls.append((block, ctx))
+        record = ctx["record"]
+        lines: list[str] = []
+        pieces: list[dict] = []
+        if block == "self_contrast":
+            for passing, failing in ctx["pairs"]:
+                source = f"child:{passing[4]}" if len(passing) > 4 else "parent"
+                partial = len(passing) > 5
+                head = f"#### contrast task {passing[0]} PASSED sample {passing[1]}"
+                if partial:
+                    head += f" PARTIAL improvement (score {passing[2]:.2f}, parent mean {passing[5]:.2f})"
+                if source != "parent":
+                    head += f" from earlier child {passing[4]} (not the parent)"
+                lines += [head, f"#### contrast task {failing[0]} FAILED sample {failing[1]}"]
+                pieces += [self.piece(passing[:4], passed=True, source=source, partial=partial),
+                           self.piece(failing, passed=False, source="parent", partial=False)]
+            header = "### Same task, pass vs fail"
+        elif block == "failing":
+            order = {t: n for n, t in enumerate(ctx["task_order"])}
+            for row in sorted(ctx["rows"], key=lambda r: (order.get(r[0], 99), r[1])):
+                lines.append(f"#### task {row[0]} sample {row[1]}")
+                pieces.append(self.piece(row))
+            header = "### Failing claimed traces"
+        elif block == "teacher":
+            claimed, exclude = set(ctx["claimed"]), set(ctx["exclude"])
+            for task, harness, score, path, *_rest in ctx["rows"]:
+                if task in claimed or task in exclude or score <= 0.99:
+                    continue
+                if ctx["self_only"] and harness != "self":
+                    continue
+                lines.append(f"#### teacher {harness} task {task} score {score}")
+                record.setdefault("tasks", []).append(task)
+                record.setdefault("files", []).append((task, str(path)))
+            header = "### Same-app teacher episodes"
+        elif block == "repair":
+            for task in ctx["tasks"]:
+                for label, rows in (("CHILD-FAILED", ctx["child_rows"][task]), ("BASE-PASSED", ctx["base_rows"][task])):
+                    for row in rows:
+                        lines.append(f"#### repair task {task} {label} sample {row[1]}")
+                        pieces.append(self.piece(row))
+            header = ""
+        elif block == "trace_stats":
+            for p in ctx["failing_pieces"]:
+                lines.append(f"task={p['task']} sample={p['sample']} included={'yes' if p['included'] else 'no'}")
+            for p in ctx["contrast_pieces"]:
+                lines.append(f"self_contrast task={p['task']} sample={p['sample']} source={p['source']}")
+            for task, why in ctx["contrast_no_pair"].items():
+                lines.append(f"self_contrast task={task} no_pair reason={why}")
+            lines.append(f"teacher_tasks={','.join(ctx['teacher_tasks']) or 'none'}")
+            return "\n".join(lines) + "\n"
+        if pieces:
+            record["pieces"] = pieces
+        if not lines:
+            return ""
+        return "\n".join(([header] if header else []) + lines) + "\n"
+
+
+def sample_job(root: Path, scores: dict[str, list[float]], *, model: str = "m-1", infra=(), crash=()) -> Path:
+    """A job dir (``native/tasks/<task>__s<n>/{result.txt,traj.jsonl}`` + ``run.beagle.json`` naming
+    ``model``); samples named in ``infra`` / ``crash`` get ``infra.json`` / ``crash.json``."""
+    for task, values in scores.items():
+        for n, value in enumerate(values):
+            d = Path(root) / "native" / "tasks" / f"{task}__s{n}"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "result.txt").write_text(f"{value}\n")
+            (d / "traj.jsonl").write_text(json.dumps({"step": 1, "response": f"{task} {value}"}) + "\n")
+            if d.name in infra:
+                (d / "infra.json").write_text("{}")
+            if d.name in crash:
+                (d / "crash.json").write_text("{}")
+    Path(root).mkdir(parents=True, exist_ok=True)
+    config = {"model": {"name": model}, "agent": {"name": "agent-x"},
+              "benchmark": {"name": "fx", "options": {"max_steps": 50, "tasks": ["a", "b"]}}}
+    (Path(root) / "run.beagle.json").write_text(json.dumps({"config": config}))
+    return Path(root)
+
+
+ROOT_SHA = "865523cc0675f7a224af3f749e2ca62d15e985e0"
+
+
+def lineage_world(tmp_path: Path, *, parent_scores, child_scores=None, child_model="m-1", **cfg_overrides):
+    """A campaign state.db with a root node (its eval job = the parent's samples) and, when
+    ``child_scores`` is given, an earlier rejected child of it whose mini-eval job holds those
+    samples; a pipeline whose parent is the root, with TraceHooks and ``cfg_overrides``."""
+    from evolve import tree
+    results = Path(tmp_path) / "results"
+    reports = results / "camp"
+    conn = tree.connect(tree.db_path_for(reports, "camp"))
+    parent_job = sample_job(Path(tmp_path) / "jobs" / "parent", parent_scores)
+    tree.insert_node(conn, id="rootnode", campaign="camp", branch_name="b", commit_sha=ROOT_SHA,
+                     parent_id=None, subset="s", status="completed", pipeline_id="p0",
+                     job_log_path=str(parent_job))
+    if child_scores is not None:
+        tree.insert_node(conn, id="child6c97", campaign="camp", branch_name="b", commit_sha=ROOT_SHA,
+                         parent_id="rootnode", subset="s", status="no_change", pipeline_id="p1")
+        child_job = sample_job(Path(tmp_path) / "jobs" / "child", child_scores, model=child_model)
+        tree.upsert_iteration_outcome(conn, campaign="camp", pipeline_id="p1", node_id="child6c97",
+                                      iteration=1, outcome="reverted_layer3", reason="gate",
+                                      mini_eval_job_path=str(child_job))
+    conn.commit()
+    p = pipeline.SelfEvolvePipeline.__new__(pipeline.SelfEvolvePipeline)
+    p.log = LOG
+    p.conn = conn
+    p.cfg = cfg(**{"gate_basis": "legacy", "reports_root": reports, **cfg_overrides})
+    p._hooks = TraceHooks()
+    p.parent_node = tree.get_node(conn, "rootnode")
+    p.child_node = SimpleNamespace(id="newchild")
+    monet = Path(tmp_path) / "monet"
+    monet.mkdir(parents=True, exist_ok=True)
+    git(monet, "init", "-q")
+    p.worktree = SimpleNamespace(monet_dir=str(monet))
+    p.pipeline_id = "p2"
+    p.claimed_tasks = ["075"]
+    p._instructions = {"075": "Capture the page"}
     return p

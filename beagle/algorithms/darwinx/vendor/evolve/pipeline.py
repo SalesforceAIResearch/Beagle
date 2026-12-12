@@ -64,8 +64,11 @@ from . import (
 # docs/self_evolve/PHASE1_NOTES.md for the mapping.
 from . import codingbench_eval as eval_runner
 
-def _prompt_path(name: str) -> Path:
+def _prompt_path(name: str, overlay: str | None = None) -> Path:
     """Prompt template lookup with optional overlay directories.
+
+    ``overlay`` is the run's ``prompt_dir`` field (R67). A template it holds wins; any other
+    falls through to the lookup below, which is unchanged when ``overlay`` is None.
 
     DARWINX_GATE_PROMPT_DIR may hold variants for a non-monet agent; only the files
     that actually differ need to exist there, everything else falls through to
@@ -79,6 +82,10 @@ def _prompt_path(name: str) -> Path:
     layering, a TB2.1 mini prompt set would have to duplicate every mini file to
     correct two of them, and the copies would drift.
     """
+    if overlay:
+        candidate = Path(overlay).expanduser() / name
+        if candidate.is_file():
+            return candidate
     override = os.environ.get("DARWINX_GATE_PROMPT_DIR", "").strip()
     for part in override.split(os.pathsep):
         part = part.strip()
@@ -1023,7 +1030,7 @@ class PipelineConfig:
 
     # ── OSWorld-V2 integration fields (docs/darwinx-configuration.md) ─────────────────────────
     # Declared here so the launcher can pass them as hparams; every default reproduces the
-    # behaviour this pipeline had before they existed. Nothing reads them yet.
+    # behaviour this pipeline had before they existed; each is read only when set away from it.
     # Gate and keep rules.
     gate_basis: str = "legacy"                    # "legacy" | "task_mean"
     final_keep_rule: str = "score"                # "score" | "claimed"
@@ -4244,7 +4251,11 @@ class SelfEvolvePipeline:
             self._setup_repair_child()                               # R52: before analyze
         if self.cfg.lineage_history:
             self._compute_lineage_history(i)                          # R44: before analyze
+        if self._hook_on("edit_lint"):
+            self._inherited_lint = self._inherited_lint_hits()       # R40: before analyze
         analyze_prompt = self._render_analyze_prompt(i, input_logs)
+        if self.cfg.teacher_corpus and self._stop_for_teacher_block(i, outcome):
+            return outcome
         self._save_prompt(i, "analyze", analyze_prompt)
         analyze = meta_agent.run(
             analyze_prompt,
@@ -4255,6 +4266,8 @@ class SelfEvolvePipeline:
             timeout_s=self.cfg.analyze_timeout_s,
             reasoning_effort=self.cfg.meta_effort,
         )
+        if self._trace_stats_on():
+            self._write_trace_stats(i, analyze_prompt, analyze)
         if self._lineage_files_on():
             self._note_seen_prompt()
         if analyze.error:
@@ -4274,6 +4287,8 @@ class SelfEvolvePipeline:
             self._persist_iteration_outcome(
                 outcome, stage="analyze", outcome_name="analyze_failed",
             )
+            return outcome
+        if self._trace_stats_on() and self._stop_for_trace_stats(i, outcome):
             return outcome
 
         plan_path = self.prompts_dir_path / f"iter_{i}_plan.md"
@@ -4331,10 +4346,37 @@ class SelfEvolvePipeline:
                 f"### Iteration {i}\n\n**implement failed**: {implement.error}\n"
             )
             outcome.reason = f"implement failed: {implement.error}"
+            if self.cfg.gate_basis == "task_mean":
+                self._write_files_written(i, pre_iter_sha)
             self._persist_iteration_outcome(
                 outcome, stage="implement", outcome_name="implement_failed",
             )
             return outcome
+        if self._hook_on("related_apps"):
+            gap = [] if self.__dict__.get("_skill_implement_sent_back") or self._is_code_node() \
+                else self._skill_coverage_gap()
+            if gap:                                     # R10: one send-back (related_apps hook only)
+                self._skill_implement_sent_back = True
+                note = self._format_missing_skills(gap)
+                self.log.info("skill coverage send-back once: %s", note.replace("\n", " | "))
+                retry_prompt = implement_prompt + "\n\n" + note
+                self._save_prompt(i, "implement_retry", retry_prompt)
+                implement = meta_agent.run(
+                    retry_prompt,
+                    workspace=self.worktree.eval_dir,
+                    log_path=self.cursor_log_dir / f"iter_{i}_implement_retry.log",
+                    model=self.cfg.meta_model,
+                    plan_mode=False,
+                    timeout_s=self.cfg.implement_timeout_s,
+                    reasoning_effort=self.cfg.meta_effort,
+                )
+                if implement.error:
+                    self._effort_append(f"### Iteration {i}\n\n**implement failed**: {implement.error}\n")
+                    outcome.reason = f"implement failed: {implement.error}"
+                    if self.cfg.gate_basis == "task_mean":
+                        self._write_files_written(i, pre_iter_sha)
+                    self._persist_iteration_outcome(outcome, stage="implement", outcome_name="implement_failed")
+                    return outcome
 
         # ─── Step 3: Review + test + commit ─────────────────────────
         self._persist_iteration_outcome(outcome, stage="review", outcome_name="running")
@@ -4367,6 +4409,8 @@ class SelfEvolvePipeline:
                 self._write_seen(pre_iter_sha)                        # R25: commits SEEN/HELDOUT
         new_shas = worktree.commits_since(self.worktree.monet_dir, pre_iter_sha)
         outcome.committed_shas = new_shas
+        if self.cfg.gate_basis == "task_mean":
+            self._write_files_written(i, pre_iter_sha)
         if not new_shas:
             self._effort_append(
                 f"### Iteration {i}\n\n"
@@ -4423,12 +4467,19 @@ class SelfEvolvePipeline:
                     violations = violations + [f"anti-cheat: {c}" for c in cheat]
             except Exception:  # noqa: BLE001
                 pass
+            # Benchmark edit lint (R17/R39): joins Layer 2 only when the hook returns findings.
+            if self._hook_on("edit_lint"):
+                lint = self._record_edit_lint(i, diff_text, self._hook_edit_lint(diff_text))
+                if lint:
+                    violations = violations + lint
             if self._lineage_files_on():
                 seen_reasons, seen_details = self._seen_lint()
                 violations = violations + seen_reasons
                 for line in seen_details:
                     self.log.info("lineage files: %s", line)
             outcome.guard_violations = violations
+            if self.cfg.gate_basis == "task_mean":
+                self._write_layer2_report(i, violations)
             if violations:
                 self.guard_violated_ever = True
                 worktree.reset_to(self.worktree.monet_dir, pre_iter_sha)
@@ -4541,6 +4592,8 @@ class SelfEvolvePipeline:
         outcome.mini_eval_net_gain = self._mini_eval_net_gain(outcome)
         if self.cfg.gate_basis == "task_mean":
             self._write_gate_report(i, outcome, canary)
+        if self.cfg.lineage_history:
+            self._write_tasks_report()                                  # R44 B
         resolver_stats = self._resolver_mini_eval_stats(outcome)
 
         _gate_rejects = self.cfg.guard_enabled and not self._mini_eval_accepts(outcome)
@@ -6071,6 +6124,18 @@ class SelfEvolvePipeline:
         if diff:
             parts.append("Its skill diff vs the base:\n```diff\n" + diff.rstrip() + "\n```")
         self._repair_pieces = []
+        # The broken tasks' failing child samples and the base's passing ones (repair traces).
+        child_rows = {t: [r for r in self._job_sample_rows(plan.get("mini_job"), t) if r[2] <= 0.99][:2]
+                      for t in tasks}
+        base_rows = {t: [r for r in self._parent_samples_and_job(t)[0] if r[2] > 0.99][:1] for t in tasks}
+        try:
+            text, record = self._traces_hook("repair", tasks=tasks, child_rows=child_rows, base_rows=base_rows)
+        except Exception as exc:  # noqa: BLE001 — the block stands without its traces
+            self.log.warning("repair traces unavailable: %s", exc)
+            text, record = "", {}
+        if text:
+            parts.append(text.strip("\n"))
+            self._repair_pieces = [p for p in record.get("pieces") or [] if isinstance(p, dict)]
         return "\n\n".join(parts)
 
     def _with_lineage_blocks(self, ctx: dict[str, Any]) -> dict[str, Any]:
@@ -6096,6 +6161,574 @@ class SelfEvolvePipeline:
             if block and block not in prompt:
                 prompt = prompt.rstrip("\n") + "\n\n" + block + "\n"
         return prompt
+
+    # ─── Proposer evidence through the benchmark hooks (R10/R17/R24/R26/R36a/R39/R40/R45/R47/
+    # R49-3/R54/R67/R68). Default hooks are no-ops and every trace block is off by default, so
+    # with both the prompts, Layer 2 and the iteration are MAIN's.
+
+    def _hook_on(self, name: str) -> bool:
+        """Whether the benchmark's hooks override ``name`` (a default hook is a no-op)."""
+        from beagle.benchmarks.base import EvolveHooks
+        return getattr(type(self.hooks), name, None) is not getattr(EvolveHooks, name, None)
+
+    def _claimed_instructions(self) -> dict[str, str]:
+        """task -> instruction text for the claimed tasks; "" where DarwinX does not know it
+        (the benchmark's lint may look it up)."""
+        known = dict(self.__dict__.get("_instructions") or {})
+        return {str(t): str(known.get(str(t)) or "") for t in dict.fromkeys(self.claimed_tasks or [])}
+
+    def _hook_edit_lint(self, diff_text: str, *, warn_only: bool = False) -> list:
+        """``hooks.edit_lint`` on a diff: [] with the default hooks. A lint that raises is a
+        violation (fail closed), except for the warn-only pass, which never rejects."""
+        try:
+            kwargs = {"warn_only": True} if warn_only else {}
+            return list(self.hooks.edit_lint(diff_text or "", self._claimed_instructions(), **kwargs) or [])
+        except Exception as exc:  # noqa: BLE001
+            if warn_only:
+                self.log.warning("edit_lint warn pass failed (ignored): %s", exc)
+                return []
+            return [generalization.Violation(kind="edit_lint_crashed", pattern=f"edit_lint crashed: {type(exc).__name__}: {exc}",
+                                             file=None, line="")]
+
+    @staticmethod
+    def _lint_reason(v) -> str:
+        """The rejection reason of a lint violation: file and rule, never the offending text."""
+        if isinstance(v, str):
+            return v
+        file, pattern = getattr(v, "file", None), str(getattr(v, "pattern", "") or getattr(v, "kind", ""))
+        return f"{file}: {pattern}" if file else pattern
+
+    def _record_edit_lint(self, i: int, diff_text: str, lint: list) -> list[str]:
+        """``iter_<i>_lint.txt`` (reasons, then the offending lines, then the inherited hits) and,
+        when there are any, ``iter_<i>_lint_warnings.txt`` (warn-only findings) when the benchmark
+        has an edit lint; returns the Layer-2 violation strings. The offending text stays in the
+        report file, out of the reasons the proposer reads."""
+        reasons = list(dict.fromkeys(self._lint_reason(v) for v in lint))
+        details = list(dict.fromkeys(f"{getattr(v, 'file', None) or '-'}: {getattr(v, 'line', '')}"
+                                     for v in lint if not isinstance(v, str) and getattr(v, "line", "")))
+        warnings = [self._lint_reason(v) for v in self._hook_edit_lint(diff_text, warn_only=True)]
+        if warnings:
+            self.log.info("edit_lint WARN (not a reject): %s", "; ".join(warnings))
+            self._write_stage(f"iter_{i}_lint_warnings.txt", "\n".join(warnings))
+        self._skill_disclosures = warnings
+        self._edit_lint = {"result": "reject" if reasons else "clean", "reasons": reasons,
+                           "details": details, "warnings": warnings}
+        self.log.info("edit_lint: %s", ("HARD-REJECT: " + "; ".join(reasons)) if reasons else "clean")
+        self._write_lint_report(i)
+        return [f"edit-lint: {r}" for r in reasons]
+
+    def _write_files_written(self, i: int, base: str) -> None:
+        """``iter_<i>_files.txt``: the files the iteration changed since ``base`` (committed, then
+        uncommitted). Report only (gate_basis: task_mean): an error is logged, never raised."""
+        try:
+            monet = str(self.worktree.monet_dir)
+            parts: list[str] = []
+            for args in (
+                ["git", "-C", monet, "diff", "--name-status", base, "HEAD"],
+                ["git", "-C", monet, "status", "--porcelain"],
+            ):
+                proc = subprocess.run(args, capture_output=True, text=True, check=False)
+                parts.append("$ " + " ".join(args))
+                parts.append((proc.stdout or "").strip() or "(none)")
+            self._write_stage(f"iter_{i}_files.txt", "\n".join(parts))
+        except Exception as exc:  # noqa: BLE001 — a report must never stop the iteration
+            self.log.warning("files written report failed: %s", exc)
+
+    def _write_layer2_report(self, i: int, violations) -> None:
+        """``iter_<i>_layer2.txt``: "clean", or the Layer-2 violations as the proposer reads them.
+        Report only (gate_basis: task_mean): an error is logged, never raised."""
+        try:
+            if not violations:
+                self._write_stage(f"iter_{i}_layer2.txt", "clean")
+                return
+            self._write_stage(f"iter_{i}_layer2.txt",
+                              generalization.format_violations_for_prompt(violations))
+        except Exception as exc:  # noqa: BLE001 — a report must never stop the iteration
+            self.log.warning("layer2 report failed: %s", exc)
+
+    def _write_lint_report(self, i: int) -> None:
+        inherited = list(self.__dict__.get("_inherited_lint") or [])
+        tail = f"\ninherited lint hits: {len(inherited)}" + "".join(
+            f"\ninherited {path}:{number} {kind}" for path, number, kind, _l in inherited)
+        report = self.__dict__.get("_edit_lint")
+        if not report:
+            self._write_stage(f"iter_{i}_lint.txt", "not run" + tail)
+            return
+        body = "\n".join([str(report.get("result", ""))] + list(report.get("reasons") or [])
+                         + list(report.get("details") or []))
+        self._write_stage(f"iter_{i}_lint.txt", body + tail)
+
+    def _skill_files(self) -> list[tuple[str, Path]]:
+        """(relative path, file) of the evolvee's ``<skill root>/*/SKILL.md`` at the worktree."""
+        if self.worktree is None:
+            return []
+        monet = Path(self.worktree.monet_dir)
+        root = self._skill_root()
+        base = monet / root if root else monet
+        return [(str(path.relative_to(monet)), path) for path in sorted(base.glob("*/SKILL.md"))]
+
+    def _inherited_lint_hits(self) -> list[tuple[str, int, str, str]]:
+        """R40: (file, line number, kind, line) of every parent skill line the benchmark's
+        ``edit_lint`` would reject if it were added (the worktree is still at the parent before
+        analyze). The same lint, one line at a time. Logged and shown; never a reject."""
+        if not self._hook_on("edit_lint") or self.worktree is None or self._is_code_node():
+            return []
+        hits: list[tuple[str, int, str, str]] = []
+        instructions = self._claimed_instructions()
+        try:
+            for rel, path in self._skill_files():
+                for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+                    if not line.strip():
+                        continue
+                    diff = f"diff --git a/{rel} b/{rel}\n--- a/{rel}\n+++ b/{rel}\n@@ -0,0 +1 @@\n+{line}\n"
+                    found = self.hooks.edit_lint(diff, instructions) or []
+                    for kind in dict.fromkeys(str(getattr(v, "kind", "") or "lint") for v in found):
+                        hits.append((rel, number, kind, line))
+        except Exception as exc:  # noqa: BLE001 — a missing hint must not stop the iteration
+            self.log.warning("inherited lint scan failed: %s", exc)
+            return []
+        self.log.info("inherited lint hits: %d", len(hits))
+        for rel, number, kind, _line in hits:
+            self.log.info("inherited lint hit %s:%d %s", rel, number, kind)
+        return hits
+
+    def _lint_rules_text(self) -> str:
+        """R39 ``hooks.lint_rules_text`` (the rules the edit lint enforces) plus, R40, the parent
+        lines that already break them. "" with the default hooks."""
+        text = ""
+        if self._hook_on("lint_rules_text") and self.worktree is not None:
+            try:
+                text = str(self.hooks.lint_rules_text(Path(self.worktree.monet_dir)) or "")
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning("lint_rules_text failed: %s", exc)
+        hits = list(self.__dict__.get("_inherited_lint") or [])
+        if hits:
+            kinds = ", ".join(dict.fromkeys(kind for _f, _n, kind, _l in hits))
+            listed = "\n".join(f"- {f}:{n} ({kind}): {line.strip()}" for f, n, kind, line in hits)
+            extra = (f"The current skill files already break the lint ({kinds}) in these lines:\n"
+                     f"{listed}\nRewrite those lines in task-independent words in this iteration; "
+                     "leaving them unchanged is fine only if you do not edit them.")
+            text = text + ("\n\n" if text else "") + extra
+        return text
+
+    def _claimed_apps(self) -> dict[str, list[str]]:
+        """R10: claimed task -> its skill areas (``hooks.related_apps``); tasks with none left out."""
+        out: dict[str, list[str]] = {}
+        for task in dict.fromkeys(self.claimed_tasks or []):
+            try:
+                apps = [str(a) for a in (self.hooks.related_apps(str(task)) or []) if str(a)]
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning("related_apps(%s) failed: %s", task, exc)
+                apps = []
+            if apps:
+                out[str(task)] = apps
+        return out
+
+    def _claimed_apps_block(self, claimed_apps: dict[str, list[str]]) -> str:
+        if not claimed_apps:
+            return ""
+        root = self._skill_root()
+        where = f"`{root}/<area>/SKILL.md`" if root else "`<area>/SKILL.md`"
+        lines = [(f"Related skill areas of the claimed tasks (each claimed task needs a {where} "
+                  "for at least one of its areas):")]
+        lines += [f"- {task}: {', '.join(apps)}" for task, apps in claimed_apps.items()]
+        return "\n".join(lines)
+
+    def _skill_coverage_gap(self) -> list[tuple[str, list[str]]]:
+        """R10: claimed tasks none of whose skill areas holds a SKILL.md after implement."""
+        claimed_apps = self._claimed_apps()
+        if not claimed_apps or self.worktree is None:
+            return []
+        present = {Path(rel).parent.name for rel, _p in self._skill_files()}
+        return [(task, apps) for task, apps in claimed_apps.items() if not set(apps) & present]
+
+    def _format_missing_skills(self, gap: list[tuple[str, list[str]]]) -> str:
+        root = self._skill_root()
+        where = f"{root}/<area>/SKILL.md" if root else "<area>/SKILL.md"
+        lines = [(f"Skill coverage check failed. Every claimed task needs {where} for at least one "
+                  "of its related areas. Missing:")]
+        lines += [f"- {task}: {', '.join(apps)}" for task, apps in gap]
+        return "\n".join(lines)
+
+    def _with_evidence_context(self, ctx: dict[str, Any]) -> dict[str, Any]:
+        """Template slots for the hook-driven blocks (a template that does not use one ignores
+        it): ``lint_rules_block``, ``claimed_apps_block``, ``allowed_skill_dirs``, and empty
+        ``lineage_history_block`` / ``repair_block`` when their switch left them unset."""
+        claimed_apps = self._claimed_apps()
+        ctx["lint_rules_block"] = self._lint_rules_text()
+        ctx["claimed_apps_block"] = self._claimed_apps_block(claimed_apps)
+        ctx["allowed_skill_dirs"] = list(dict.fromkeys(a for apps in claimed_apps.values() for a in apps))
+        ctx.setdefault("lineage_history_block", "")
+        ctx.setdefault("repair_block", "")
+        return ctx
+
+    def _append_unplaced(self, prompt: str, ctx: dict[str, Any]) -> str:
+        """The prompt plus the lint rules and the related skill areas, when non-empty and the
+        template did not place them (R36a: a rule that rejects proposer output is shown)."""
+        for key in ("lint_rules_block", "claimed_apps_block"):
+            block = str(ctx.get(key) or "")
+            if block and block not in prompt:
+                prompt = prompt.rstrip("\n") + "\n\n" + block + "\n"
+        return prompt
+
+    # Sample rows: (task, sample, score, trace path), read through hooks.sample_scores(samples=True).
+
+    def _job_sample_rows(self, job, task: str, *, crash_counts: bool = False) -> list[tuple[str, str, float, str]]:
+        """``task``'s samples in one job, void ones left out (R27); an agent-crash sample is
+        left out too unless ``crash_counts`` (R68: a measured failure)."""
+        if not job or not Path(job).is_dir():
+            return []
+        try:
+            got = self.hooks.sample_scores(job, samples=True) or {}
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("sample rows of %s unreadable: %s", job, exc)
+            return []
+        rows: list[tuple[str, str, float, str]] = []
+        for key, samples in got.items():
+            if self._base_task(key) != self._base_task(task):
+                continue
+            for s in samples or []:
+                if not isinstance(s, dict) or s.get("void") or (s.get("crash") and not crash_counts):
+                    continue
+                try:
+                    rows.append((str(task), str(s["sample"]), float(s["score"]), str(s.get("trace") or "")))
+                except (KeyError, TypeError, ValueError):
+                    continue
+        return rows
+
+    def _void_samples(self, job, task: str) -> list[str]:
+        """R68: "<sample> (<why>)" for ``task``'s void or agent-crash samples in ``job``."""
+        if not job or not Path(job).is_dir():
+            return []
+        try:
+            got = self.hooks.sample_scores(job, samples=True) or {}
+        except Exception:  # noqa: BLE001
+            return []
+        return [f"{s.get('sample')} ({s.get('void') or 'agent crash'})"
+                for key, samples in got.items() if self._base_task(key) == self._base_task(task)
+                for s in samples or [] if isinstance(s, dict) and (s.get("void") or s.get("crash"))]
+
+    def _node_job_paths(self, node) -> list[str]:
+        jobs: list[str] = []
+        if node is None:
+            return jobs
+        if getattr(node, "job_log_path", None):
+            jobs.append(str(node.job_log_path))
+        try:
+            rows = self.conn.execute(
+                "SELECT job_log_path FROM node_evals WHERE node_id = ? AND job_log_path IS NOT NULL",
+                (node.id,),
+            ).fetchall()
+            jobs.extend(str(row[0]) for row in rows if row[0])
+        except Exception as exc:  # noqa: BLE001 — no node_evals table: the node's own job only
+            self.log.debug("node_evals of %s unreadable: %s", node.id, exc)
+        return list(dict.fromkeys(jobs))
+
+    def _ancestor_job_paths(self) -> list[str]:
+        """Eval jobs of the parent and its ancestors."""
+        jobs: list[str] = []
+        node = self.parent_node
+        seen: set[str] = set()
+        while node is not None and node.id not in seen:
+            seen.add(node.id)
+            jobs.extend(self._node_job_paths(node))
+            if not getattr(node, "parent_id", None):
+                break
+            node = tree.get_node(self.conn, node.parent_id)
+        return list(dict.fromkeys(jobs))
+
+    def _parent_samples_and_job(self, task: str) -> tuple[list[tuple[str, str, float, str]], str]:
+        """The parent's samples of ``task``: its eval job with the most valid samples of it.
+        Only the parent node's own jobs, never a teacher index; void samples left out (R27)."""
+        best: list[tuple[str, str, float, str]] = []
+        best_job = ""
+        for job in self._node_job_paths(getattr(self, "parent_node", None)):
+            rows = self._job_sample_rows(job, task)
+            if len(rows) > len(best):
+                best, best_job = rows, str(job)
+        return best, best_job
+
+    @staticmethod
+    def _job_protocol(job: str) -> str | None:
+        """What a job ran: model, agent and the scalar benchmark options of its run config
+        (``run.beagle.json``, else ``run.json``). None without a readable config."""
+        for name in ("run.beagle.json", "run.json"):
+            try:
+                data = json.loads((Path(job) / name).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            config = data.get("config") if isinstance(data, dict) else None
+            if not isinstance(config, dict):
+                continue
+            options = ((config.get("benchmark") or {}).get("options")) or {}
+            return json.dumps({
+                "model": (config.get("model") or {}).get("name"),
+                "agent": (config.get("agent") or {}).get("name"),
+                "options": {k: v for k, v in options.items()
+                            if isinstance(v, (str, int, float, bool)) or v is None},
+            }, sort_keys=True)
+        return None
+
+    def _earlier_child_pass(self, task: str, parent_job: str, *, partial_above: float | None = None,
+                            strictly_above: float | None = None):
+        """R45: a passing sample of ``task`` from an earlier child of this lineage (rejected ones
+        included), most recent child first, on the parent job's protocol. (task, sample, score,
+        trace, child node id) or None. R54 ``partial_above``: instead the best non-passing sample
+        over all such children scoring at least ``partial_above`` (and above ``strictly_above``)."""
+        want = self._job_protocol(parent_job) if parent_job else None
+        if not want:
+            self.log.info("self-contrast %s: parent job has no run config; no child pass", task)
+            return None
+        from . import lineage_history as lh
+        children = lh.lineage_child_jobs(
+            self._results_root(), root_commit=self._lineage_root_commit(), repos=self._lineage_repos(),
+            exclude=[getattr(getattr(self, "child_node", None), "id", "")])
+        best = None
+        for node_id, job in children:
+            if partial_above is None:
+                rows = [r for r in self._job_sample_rows(job, task) if r[2] > 0.99]
+            else:
+                rows = [r for r in self._job_sample_rows(job, task) if partial_above - 1e-9 <= r[2] <= 0.99
+                        and (strictly_above is None or r[2] > strictly_above + 1e-9)]
+            if not rows:
+                continue
+            if self._job_protocol(job) != want:
+                self.log.info("self-contrast %s: child %s job ran another protocol; skipped", task, str(node_id)[:8])
+                continue
+            if partial_above is None:
+                return rows[0] + (str(node_id)[:8],)
+            top = max(rows, key=lambda r: r[2])
+            if best is None or top[2] > best[2] + 1e-9:
+                best = top + (str(node_id)[:8],)
+        return best
+
+    def _traces_hook(self, block: str, **ctx: Any) -> tuple[str, dict]:
+        """``hooks.proposer_traces(block, ...)`` with the instructions and a record dict."""
+        record: dict = {}
+        text = self.hooks.proposer_traces(
+            block, instructions=dict(self.__dict__.get("_instructions") or {}), record=record, **ctx) or ""
+        return str(text), record
+
+    def _self_contrast_trace_block(self) -> str:
+        """R24 (``self_contrast_traces``): per claimed task, one passing and one failing sample
+        side by side. The pass side is the parent's own; failing that an earlier lineage child's
+        pass (R45); failing that the best partial child sample at least 0.10 above the parent
+        mean and above every parent sample (R54). An agent-crash sample may be the failing side
+        (R68). Held-out, pending, canary and excluded tasks are never paired."""
+        self._self_contrast_pieces, self._self_contrast_block = [], ""
+        self._self_contrast_no_pair = {}
+        if not self.cfg.self_contrast_traces:
+            return ""
+        excluded = self._proposer_excluded()
+        pairs = []
+        for task in [str(t) for t in self.claimed_tasks or []]:
+            if self._base_task(task) in excluded:
+                self.log.error("self-contrast: excluded task %s is claimed; not paired", task)
+                continue
+            rows, job = self._parent_samples_and_job(task)
+            passing = [r for r in rows if r[2] > 0.99]
+            failing = [r for r in rows if r[2] <= 0.99]
+            if not rows:
+                self._self_contrast_no_pair[task] = "no valid parent sample"
+            elif passing and not failing:
+                crashed = [r for r in self._job_sample_rows(job, task, crash_counts=True) if r[2] <= 0.99]
+                if crashed:
+                    failing = crashed[:1]
+                    self.log.info("self-contrast %s: failing side is an agent-crash sample %s", task, crashed[0][1])
+                else:
+                    void = self._void_samples(job, task)
+                    self._self_contrast_no_pair[task] = (
+                        f"parent passed every valid sample ({len(passing)}/{len(rows)})"
+                        + (f"; its failing sample(s) are void: {', '.join(void)}" if void else ""))
+            if passing and failing:
+                pairs.append((passing[0], failing[0]))
+                self.log.info("self-contrast %s: parent %d/%d", task, len(passing), len(rows))
+            elif failing and not passing:
+                try:
+                    child = self._earlier_child_pass(task, job)
+                    if child is None:
+                        parent_mean = sum(r[2] for r in rows) / len(rows)
+                        child = self._earlier_child_pass(task, job, partial_above=parent_mean + 0.10,
+                                                         strictly_above=max(r[2] for r in rows))
+                        if child is not None:
+                            child = child + (parent_mean,)
+                except Exception as exc:  # noqa: BLE001 — a missing pair must not stop analyze
+                    self.log.warning("self-contrast %s: child pass lookup failed: %s", task, exc)
+                    child = None
+                if child is None:
+                    self._self_contrast_no_pair[task] = (
+                        f"parent 0/{len(rows)} and no earlier lineage child has a pass, or a partial "
+                        "sample >= parent mean + 0.10 and above every parent sample, on this protocol")
+                else:
+                    pairs.append((child, failing[0]))
+                    self.log.info("self-contrast %s: parent 0/%d, %s from earlier child %s (score %.3f)",
+                                  task, len(rows), "partial" if len(child) > 5 else "pass", child[4], child[2])
+        if not pairs:
+            return ""
+        block, record = self._traces_hook("self_contrast", pairs=pairs)
+        self._self_contrast_pieces = list(record.get("pieces") or [])
+        self._self_contrast_block = block
+        return block
+
+    def _failing_samples(self, task: str) -> list[tuple[str, str, float, str]]:
+        """``task``'s samples at or below 0.99 in the parent's and its ancestors' eval jobs."""
+        found: list[tuple[str, str, float, str]] = []
+        seen: set[str] = set()
+        for job in self._ancestor_job_paths():
+            for row in self._job_sample_rows(job, task, crash_counts=True):
+                if row[2] <= 0.99 and row[3] not in seen:
+                    seen.add(row[3])
+                    found.append(row)
+        return found
+
+    def _claimed_by_parent_mean(self) -> list[str]:
+        """R49: claimed tasks by ascending parent mean (most headroom first); unknown last."""
+        from .gate_units import pass_and_partial
+        means: dict[str, float] = {}
+        for task in [str(t) for t in self.claimed_tasks or []]:
+            try:
+                scores = self._parent_ksample_scores(task)[0]
+            except Exception:  # noqa: BLE001 — order only
+                scores = []
+            means[task] = pass_and_partial(scores)[1] if scores else 2.0
+        return sorted(means, key=lambda t: (means[t], t))
+
+    def _failing_claimed_trace_block(self) -> str:
+        """R3/R49-3 (``failing_claimed_traces``): the claimed tasks' failing samples, tasks in
+        ascending parent mean, rendered by ``hooks.proposer_traces("failing")``. A hook that
+        raises stops the analyze stage (the prompt could not be audited)."""
+        self._failing_pieces, self._failing_block = [], ""
+        if not self.cfg.failing_claimed_traces:
+            return ""
+        rows: list[tuple[str, str, float, str]] = []
+        for task in [str(t) for t in self.claimed_tasks or []]:
+            rows.extend(self._failing_samples(task))
+        if not rows:
+            return ""
+        block, record = self._traces_hook("failing", rows=rows, task_order=self._claimed_by_parent_mean())
+        self._failing_pieces = list(record.get("pieces") or [])
+        self._failing_block = block
+        if block:
+            self.log.info("failing claimed traces: %d piece(s)", sum(1 for p in self._failing_pieces
+                                                                     if p.get("included")))
+        return block
+
+    def _skill_teacher_block(self) -> str:
+        """R26/R47 (``teacher_corpus``): passing episodes of other tasks from the teacher index,
+        never a claimed task's own and never an excluded task, rendered by
+        ``hooks.proposer_traces("teacher")``. A failure rejects the iteration (fail closed)."""
+        self._teacher_block_failed = False
+        self._skill_teacher_tasks, self._skill_teacher_files = [], []
+        if not self.cfg.teacher_corpus:
+            return ""
+        try:
+            from .teacher_supervision import load_corpus
+            corpus = Path(str(self.cfg.teacher_corpus)).expanduser()
+            text, record = self._traces_hook(
+                "teacher", claimed=[str(t) for t in self.claimed_tasks or []], rows=load_corpus(corpus),
+                corpus=corpus, self_only=str(self.cfg.teacher_sources or "self") != "all",
+                exclude=sorted(self._proposer_excluded()))
+        except Exception as exc:  # noqa: BLE001 — fail closed
+            self.log.error("skill teachers failed: %s", exc)
+            self._teacher_block_failed = True
+            return ""
+        self._skill_teacher_tasks = [str(t) for t in record.get("tasks") or []]
+        self._skill_teacher_files = [(str(t), Path(p)) for t, p in record.get("files") or []]
+        if self._skill_teacher_tasks:
+            self.log.info("skill teachers: %s", " ".join(self._skill_teacher_tasks))
+        return text
+
+    def _evidence_blocks(self) -> str:
+        """The teacher, failing-trace and self-contrast blocks of the analyze prompt, each ""
+        unless its field is set (``teacher_corpus``, ``failing_claimed_traces``,
+        ``self_contrast_traces``)."""
+        if not (self.cfg.teacher_corpus or self.cfg.failing_claimed_traces
+                or self.cfg.self_contrast_traces) or self._is_code_node():
+            return ""
+        return self._skill_teacher_block() + self._failing_claimed_trace_block() + self._self_contrast_trace_block()
+
+    def _stop_for_teacher_block(self, i: int, outcome) -> bool:
+        if not self.__dict__.get("_teacher_block_failed"):
+            return False
+        outcome.reason = "teacher_block_failed"
+        self._write_decision(i, "reject teacher_block_failed")
+        self._persist_iteration_outcome(outcome, stage="analyze", outcome_name="teacher_block_failed")
+        return True
+
+    def _trace_stats_on(self) -> bool:
+        return bool(self.cfg.failing_claimed_traces or self.cfg.self_contrast_traces
+                    or self.cfg.teacher_corpus or self.cfg.lineage_history)
+
+    def _write_trace_stats(self, i: int, prompt: str, analyze) -> bool:
+        """``iter_<i>_trace_stats.txt``: ``hooks.proposer_traces("trace_stats")`` (what of each
+        trace the analyze prompt held) plus, with ``lineage_history``, the history's size (R44).
+        Nothing is written when both are empty. A hook that raises or text that cannot be written
+        sets ``_trace_stats_failed`` (``_stop_for_trace_stats`` rejects: no audit)."""
+        self._trace_stats_failed = False
+        try:
+            prompt_path = self.prompts_dir_path / f"iter_{i}_analyze.md"
+            prompt_bytes = prompt_path.stat().st_size if prompt_path.is_file() else len((prompt or "").encode())
+            usage = getattr(analyze, "usage", None)
+            body, _record = self._traces_hook(
+                "trace_stats", failing_text=self.__dict__.get("_failing_block") or "",
+                failing_pieces=list(self.__dict__.get("_failing_pieces") or []),
+                teacher_tasks=list(self.__dict__.get("_skill_teacher_tasks") or []),
+                contrast_text=self.__dict__.get("_self_contrast_block") or "",
+                contrast_pieces=list(self.__dict__.get("_self_contrast_pieces") or []),
+                contrast_no_pair=dict(self.__dict__.get("_self_contrast_no_pair") or {}),
+                prompt_bytes=prompt_bytes, usage=usage if isinstance(usage, dict) else {})
+            if self.cfg.lineage_history:
+                body = (body.rstrip("\n") + "\n" if body else "") + (
+                    f"lineage_history chars={len(self.__dict__.get('_lineage_history_text') or '')} "
+                    f"nodes={int(self.__dict__.get('_lineage_history_nodes') or 0)}\n")
+            if not body:
+                return False
+            self._write_stage(f"iter_{i}_trace_stats.txt", body)
+        except Exception as exc:  # noqa: BLE001 — fail closed in _stop_for_trace_stats
+            self.log.error("trace stats not written: %s: %s", type(exc).__name__, exc)
+            try:
+                self._write_stage(f"iter_{i}_trace_stats.txt", f"trace stats failed: {type(exc).__name__}\n")
+            except Exception as write_exc:  # noqa: BLE001 — the reject does not need the file
+                self.log.error("trace stats failure not recorded: %s", write_exc)
+            self._trace_stats_failed = True
+            return False
+        return True
+
+    def _stop_for_trace_stats(self, i: int, outcome) -> bool:
+        if not self.__dict__.get("_trace_stats_failed"):
+            return False
+        outcome.reason = "trace_stats_failed"
+        self._write_decision(i, "reject trace_stats_failed")
+        self._persist_iteration_outcome(outcome, stage="analyze", outcome_name="trace_stats_failed")
+        return True
+
+    def _write_tasks_report(self) -> None:
+        """R44 B (``lineage_history``): ``hooks.tasks_report`` written to ``<run dir>/TASKS.json``
+        and ``<results>/lineage_<root12>/TASKS.json``. Nothing when the hook returns nothing;
+        never stops the run."""
+        try:
+            monet = str(self.worktree.monet_dir) if self.__dict__.get("worktree") else ""
+            root_commit = self._lineage_root_commit()
+            body = self.hooks.tasks_report(
+                claimed=[str(t) for t in self.claimed_tasks or []],
+                canaries=[str(t) for t in (self.cfg.guard_canary_tasks or [])],
+                heldout=self._lineage_heldout(),
+                teachers=[t for t, _p in (self.__dict__.get("_skill_teacher_files") or [])],
+                extra_tasks=list(self.cfg.subset_tasks or []),
+                parent_scores_of=lambda t: self._parent_ksample_scores(str(t))[0],
+                results_root=self._results_root(), root_commit=root_commit, repo=monet)
+            if not body:
+                return
+            text = json.dumps(body, indent=2, sort_keys=True) + "\n"
+            paths = [Path(self.cfg.reports_root) / "TASKS.json"]
+            if root_commit:
+                paths.append(self._results_root() / f"lineage_{root_commit[:12]}" / "TASKS.json")
+            for path in paths:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            self.log.info("TASKS.json written: %s", " ".join(str(p) for p in paths))
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("TASKS.json not written: %s", exc)
 
     def _render_analyze_prompt(self, i: int, input_logs: Path) -> str:
         assert self.worktree and self.parent_node
@@ -6163,6 +6796,10 @@ class SelfEvolvePipeline:
         renderers run MAIN's code unchanged."""
         return bool(
             self.cfg.lineage_history or self.cfg.near_miss_repair
+            or self.cfg.teacher_corpus or self.cfg.failing_claimed_traces
+            or self.cfg.self_contrast_traces or self.cfg.prompt_dir
+            or self._hook_on("edit_lint") or self._hook_on("lint_rules_text")
+            or self._hook_on("related_apps")
         )
 
     def _render_analyze_with_extras(self, i: int, template: str, trials: list,
@@ -6176,16 +6813,18 @@ class SelfEvolvePipeline:
         )
         if self.cfg.lineage_history or self.cfg.near_miss_repair:
             ctx = self._with_lineage_blocks(ctx)
+        ctx = self._with_evidence_context(ctx)
         _analyze_prompt = cursor_agent.render_prompt(
             self._template_path(template),
             ctx,
         )
         if self.cfg.lineage_history or self.cfg.near_miss_repair:
             _analyze_prompt = self._append_lineage_blocks(i, _analyze_prompt)
+        _analyze_prompt = self._append_unplaced(_analyze_prompt, ctx)
         # Dual supervision INTO THE PROPOSER PROMPT (teacher SFT + self-contrast RL).
         # These were previously only reaching the GATE via analyze_digest_block; the
         # proposer never saw them. Append here so the proposer can actually use them.
-        return _analyze_prompt + self._dual_supervision_block()
+        return _analyze_prompt + self._dual_supervision_block() + self._evidence_blocks()
 
     def _dual_supervision_block(self) -> str:
         """Teacher (SFT) + self-contrast (RL) reference blocks for the claimed tasks,
@@ -6222,7 +6861,8 @@ class SelfEvolvePipeline:
         """``_render_implement_prompt`` when :meth:`_prompt_extras_on`."""
         if self.cfg.lineage_history or self.cfg.near_miss_repair:
             ctx = self._with_lineage_blocks(ctx)
-        return cursor_agent.render_prompt(self._template_path(template), ctx)
+        ctx = self._with_evidence_context(ctx)
+        return self._append_unplaced(cursor_agent.render_prompt(self._template_path(template), ctx), ctx)
 
     def _render_review_prompt(self, i: int, pre_iter_sha: str) -> str:
         assert self.worktree
@@ -6565,7 +7205,7 @@ class SelfEvolvePipeline:
             return ""
 
     def _template_path(self, name: str) -> Path:
-        return _prompt_path(name)
+        return _prompt_path(name, overlay=self.cfg.prompt_dir)
 
     def _save_prompt(self, i: int, kind: str, body: str) -> None:
         (self.prompts_dir_path / f"iter_{i}_{kind}.md").write_text(body)
@@ -6674,6 +7314,11 @@ class SelfEvolvePipeline:
             except Exception as e:  # noqa: BLE001 — never let the scan break the gate
                 cheat_reasons = []
                 self.log.warning("anti-cheat scan failed (ignored): %s", e)
+            if self._hook_on("edit_lint"):
+                eq_lint = self._hook_edit_lint(diff_text)
+                if eq_lint:
+                    cheat_reasons = list(cheat_reasons) + [
+                        "edit-lint: " + self._lint_reason(v) for v in eq_lint]
             if cheat_reasons:
                 from gate import matchfix_gate as _mfg
                 self.log.info(
@@ -7104,6 +7749,8 @@ class SelfEvolvePipeline:
             },
             deltas=(improved_tasks, regressed_tasks) if self.cfg.gate_basis == "task_mean" else None,
         )
+        if self.cfg.lineage_history:
+            self._write_tasks_report()                                  # R44 B: after the final eval
         # ─── Dynamic-equivalence EXTEND half of the contract ─────────────
         # A child is a real win only if it solves >=1 task the parent did
         # NOT and the net task delta is positive (extend the structure, not

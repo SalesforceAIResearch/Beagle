@@ -347,16 +347,28 @@ class EvolveHooks:
     :meth:`Benchmark.evolve_hooks`. With the defaults, DarwinX behaves as if the hook did not exist.
     """
 
-    def edit_lint(self, diff_text: str, claimed_instructions: dict[str, str]) -> list[LintViolation]:
-        """Benchmark-side lint of a proposer diff (OSWorld-V2 plugin: ``edit_lint.lint_diff``)."""
+    def edit_lint(self, diff_text: str, claimed_instructions: dict[str, str], *,
+                  warn_only: bool = False) -> list[LintViolation]:
+        """Benchmark-side lint of a proposer diff (OSWorld-V2 plugin: ``edit_lint.lint_diff`` and
+        ``lint_skill_copy``). Every violation returned rejects the iteration at Layer 2.
+
+        ``claimed_instructions`` maps each claimed task to its instruction text; a blank value
+        means DarwinX does not know it and the plugin may look it up. ``warn_only=True`` asks
+        instead for findings that are reported but never reject (OSWorld-V2 plugin:
+        ``warn_skill_anchors``)."""
         return []
 
     def lint_rules_text(self, parent_tree: str | Path) -> str:
-        """The lint rules as proposer prompt text (OSWorld-V2 plugin: ``edit_lint.lint_rules_block``)."""
+        """The rules :meth:`edit_lint` enforces, as proposer prompt text (OSWorld-V2 plugin:
+        ``edit_lint.lint_rules_block``). A rule that rejects proposer output must be stated here
+        too: DarwinX shows this text in the analyze and implement prompts."""
         return ""
 
     def related_apps(self, task_id: str) -> list[str]:
-        """Apps or skill areas a task touches (OSWorld-V2 plugin: ``edit_lint.related_apps``)."""
+        """Apps or skill areas a task touches (OSWorld-V2 plugin: ``edit_lint.related_apps``).
+        DarwinX treats each name as a skill directory under the evolvee's skill root: the
+        prompt lists them and an implement stage that leaves a claimed task with none of them
+        holding a ``SKILL.md`` is sent back once."""
         return []
 
     def classify_infra(self, sample_dir: str | Path) -> str | None:
@@ -365,7 +377,7 @@ class EvolveHooks:
         ``sample_scores(samples=True)`` rows. OSWorld-V2 plugin: ``zero_table.infra_pattern``."""
         return None
 
-    def sample_scores(self, job_dir: str | Path) -> dict[str, list[float]]:
+    def sample_scores(self, job_dir: str | Path, *, samples: bool = False) -> dict[str, list]:
         """Per-task sample rewards of one eval job (OSWorld-V2 plugin: ``result.txt`` per episode).
 
         Generic default: every per-trial ``result.json`` under ``job_dir``, grouped by task in path
@@ -373,22 +385,59 @@ class EvolveHooks:
         SWE-bench Verified runs) and beagle's TaskResult shape (:func:`write_result_json`, written
         by per-task harnesses such as swe_bench_verified). A trial that never reached grading is
         skipped.
+
+        ``samples=True`` returns one dict per sample instead of its reward: ``sample`` (the
+        sample's name), ``score``, ``trace`` (its trajectory file), ``void`` (why the sample does
+        not count, e.g. an infra failure, else None) and ``crash`` (the agent crashed: a measured
+        failure, not a void one). A row may also carry ``signals``: display-only observations
+        about the sample (shown next to its score, never a verdict). The default reads the same
+        trials, with the trial dir's ``agent/trajectory.json`` as the trace and nothing void.
         """
-        out: dict[str, list[float]] = {}
+        out: dict[str, list] = {}
         for path in sorted(Path(job_dir).rglob("result.json")):
             got = _sample_from_result_json(path)
-            if got is not None:
+            if got is None:
+                continue
+            if samples:
+                out.setdefault(got[0], []).append({
+                    "sample": path.parent.name, "score": got[1],
+                    "trace": str(path.parent / "agent" / "trajectory.json"),
+                    "void": None, "crash": False})
+            else:
                 out.setdefault(got[0], []).append(got[1])
         return out
 
     def tasks_report(self, **ctx: Any) -> dict:
-        """Per-task facts for the proposer's report (OSWorld-V2 plugin: ``tasks_report.build``)."""
+        """Per-task facts for the proposer's report (OSWorld-V2 plugin: ``tasks_report.build``).
+
+        DarwinX writes a non-empty result to ``<run dir>/TASKS.json`` (``lineage_history`` runs
+        only). ``ctx``: ``claimed``, ``canaries``, ``heldout``, ``teachers``, ``extra_tasks``,
+        ``parent_scores_of`` (task -> the parent's sample rewards), ``results_root``,
+        ``root_commit``, ``repo``."""
         return {}
 
     def proposer_traces(self, block: str, **ctx: Any) -> str:
         """Extra trace text for one prompt block: ``teacher``, ``failing``, ``self_contrast``,
         ``repair`` or ``trace_stats`` (OSWorld-V2 plugin: ``edit_lint.render_skill_teacher_block``,
-        ``assemble_failing_traces``, ``assemble_self_contrast``, ``render_trace_stats``)."""
+        ``assemble_failing_traces``, ``assemble_self_contrast``, ``render_trace_stats``).
+
+        DarwinX picks the samples; the plugin renders them. ``ctx`` always holds
+        ``instructions`` (task -> instruction text, may be empty) and ``record``, a dict the plugin
+        may fill with what it included: ``pieces`` (one dict per trace: ``task``, ``sample``,
+        ``traj``, ``included``, and for self-contrast ``source``), ``tasks`` and ``files``
+        (teacher task ids and ``(task, trace path)``). Per block:
+
+        * ``teacher``: ``claimed``, ``rows`` (the ``teacher_corpus`` index rows), ``corpus`` (its
+          path), ``self_only``, ``exclude`` (tasks never shown).
+        * ``failing``: ``rows`` (``(task, sample, score, trace)`` of failing claimed samples) and
+          ``task_order``.
+        * ``self_contrast``: ``pairs`` (``(passing, failing)`` sample tuples; an earlier child's
+          sample carries its node id, a partial one also the parent mean).
+        * ``repair``: ``tasks``, ``child_rows`` and ``base_rows`` (task -> sample tuples).
+        * ``trace_stats``: ``failing_text``, ``failing_pieces``, ``teacher_tasks``,
+          ``contrast_text``, ``contrast_pieces``, ``contrast_no_pair``, ``prompt_bytes``,
+          ``usage``. Its text is written to ``iter_<i>_trace_stats.txt``.
+        """
         return ""
 
     def env_gate(self, repo_root: str | Path, patch_dir: str | Path) -> str | None:
