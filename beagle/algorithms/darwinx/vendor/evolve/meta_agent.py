@@ -166,7 +166,11 @@ def run(*args: Any, reasoning_effort: str | None = None, **kwargs: Any):
     Standalone: cursor is forwarded verbatim (``reasoning_effort`` intentionally dropped —
     cursor has no effort flag, it is encoded in the model slug); monet_code / claude_code
     receive it and translate to their ``--effort``.
+
+    ``sandbox=True`` (the pipeline's ``proposer_sandbox`` stages only): see :func:`_run_sandboxed`.
     """
+    if kwargs.pop("sandbox", False):
+        return _run_sandboxed(*args, reasoning_effort=reasoning_effort, **kwargs)
     editor = _resolve_editor()
     if editor is not None:
         return _run_editor(editor, *args, **kwargs)
@@ -181,6 +185,60 @@ def run(*args: Any, reasoning_effort: str | None = None, **kwargs: Any):
     return cursor_agent.run(*args, **kwargs)
 
 
+#: The refusal of a sandboxed stage that cannot carry the sandbox wrapper.
+_NO_SANDBOX = "proposer spawn refused: no sandbox wrapper"
+SANDBOX_REFUSED_EXIT = 93
+
+
+def _refused_unsandboxed(log_path: Any = None, why: str = _NO_SANDBOX):
+    from pathlib import Path
+
+    from .cursor_agent import CursorResult
+    return CursorResult(text="", exit_code=SANDBOX_REFUSED_EXIT, error=why,
+                        raw_log_path=Path(log_path) if log_path is not None else None)
+
+
+def _accepts(fn: Any, name: str) -> bool:
+    import inspect
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
+
+
+def _run_sandboxed(*args: Any, reasoning_effort: str | None = None,
+                   command_prefix: list[str] | None = None, **kwargs: Any):
+    """A ``proposer_sandbox`` stage: the spawn must carry ``command_prefix`` (the sandbox
+    wrapper), else it is refused (exit 93) and never runs on the host. The Claude Code editor
+    is put in its sandbox shape (``sandbox=True``); standalone cursor prepends the prefix to
+    its argv. A backend or injected editor that cannot take the prefix is refused too."""
+    log_path = kwargs.get("log_path")
+    if not command_prefix:
+        return _refused_unsandboxed(log_path)
+    prefix = list(command_prefix)
+    editor = _resolve_editor()
+    if editor is not None:
+        shim = _host_shim()
+        if shim is not None and hasattr(shim, "run") and shim.current_editor() is editor:
+            return shim.run(*args, command_prefix=prefix, sandbox=True, **kwargs)
+        if not _accepts(editor.edit, "command_prefix"):
+            return _refused_unsandboxed(log_path, f"{_NO_SANDBOX} (editor takes no command_prefix)")
+        passthrough = ("plan_mode", "model", "timeout_s", "extra_args", "log_path")
+        extra: dict[str, Any] = {"command_prefix": prefix}
+        if _accepts(editor.edit, "sandbox"):
+            extra["sandbox"] = True
+        return editor.edit(*args, **{k: v for k, v in kwargs.items() if k in passthrough}, **extra)
+    backend = active_backend()
+    if backend == "claude_code":
+        return _run_claude_code(*args, reasoning_effort=reasoning_effort, command_prefix=prefix,
+                                sandbox=True, **kwargs)
+    if backend == "cursor":
+        from . import cursor_agent
+        return cursor_agent.run(*args, command_prefix=prefix, **kwargs)
+    return _refused_unsandboxed(log_path, f"{_NO_SANDBOX} ({backend} has no sandboxed spawn)")
+
+
 def _run_claude_code(
     prompt: str,
     *,
@@ -191,6 +249,8 @@ def _run_claude_code(
     timeout_s: int | None = None,
     reasoning_effort: str | None = None,
     extra_args: list[str] | None = None,
+    command_prefix: list[str] | None = None,
+    sandbox: bool = False,
     **_ignored: Any,
 ):
     """``META_AGENT=claude_code``: one stage on the Claude Code editor, as a ``CursorResult``.
@@ -199,6 +259,8 @@ def _run_claude_code(
     campaign's ``claude_code:`` block (``run_config.load_claude_code_config``); the call's
     ``reasoning_effort`` is its ``effort``. The project-root ``.env`` is loaded first, as the
     retired ``claude_code_agent.run`` did (idempotent; host env wins over ``.env``).
+    ``sandbox`` (``proposer_sandbox`` stages): the editor's sandbox shape, behind
+    ``command_prefix``.
     """
     from pathlib import Path
 
@@ -213,10 +275,15 @@ def _run_claude_code(
     config.pop("effort", None)
     if reasoning_effort is not None:
         config["effort"] = reasoning_effort
+    sandboxed: dict[str, Any] = {}
+    if sandbox:
+        config["sandbox"] = True
+        sandboxed["command_prefix"] = command_prefix
     editor = ClaudeCodeAgent(AgentSpec(name="claude-code", config=config))
     result = editor.edit(
         prompt, Path(workspace), plan_mode=plan_mode, model=model or config["model"],
         timeout_s=timeout_s or DEFAULT_TIMEOUT_S, extra_args=extra_args, log_path=log_path,
+        **sandboxed,
     )
     return CursorResult(
         text=result.text, exit_code=result.exit_code, duration_ms=result.duration_ms,

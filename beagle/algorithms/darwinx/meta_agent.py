@@ -59,23 +59,53 @@ def run(
     timeout_s: int | None = None,
     extra_args: list[str] | None = None,
     log_path: str | Path | None = None,
+    command_prefix: list[str] | None = None,
+    sandbox: bool = False,
     **_ignored: Any,
 ) -> EditResult:
     """``meta_agent.run``-shaped entry → the injected ``Editor.edit``.
 
     ``plan_mode`` selects analysis (read-only) vs edit. Extra kwargs the algorithm may pass
     (e.g. ``reasoning_effort``) are accepted and ignored — the Editor's own config owns those.
+
+    ``sandbox=True`` (DarwinX ``proposer_sandbox`` stages): the call must carry
+    ``command_prefix`` (the sandbox wrapper) and the Editor must accept it; otherwise the stage
+    is refused (exit 93) and nothing is spawned. The Editor is asked for its sandbox shape
+    (``sandbox=True``) when it takes that keyword.
     """
     if _EDITOR is None:
         raise RuntimeError(
             "darwinx meta_agent shim: no Editor injected — call set_editor(...) before running "
             "(the adapter wires the run's evolver)."
         )
+    if sandbox:
+        return _run_sandboxed(str(prompt), Path(workspace), command_prefix, plan_mode=plan_mode,
+                              model=model, timeout_s=timeout_s, extra_args=extra_args,
+                              log_path=log_path)
     return _EDITOR.edit(
         str(prompt), Path(workspace),
         plan_mode=plan_mode, model=model, timeout_s=timeout_s, extra_args=extra_args,
         log_path=log_path,
     )
+
+
+_NO_SANDBOX = "proposer spawn refused: no sandbox wrapper"
+
+
+def _run_sandboxed(prompt: str, workspace: Path, command_prefix: list[str] | None,
+                   **kwargs: Any) -> EditResult:
+    import inspect
+
+    if not command_prefix:
+        return EditResult(text="", exit_code=93, error=_NO_SANDBOX)
+    params = inspect.signature(_EDITOR.edit).parameters
+    if "command_prefix" not in params:
+        return EditResult(text="", exit_code=93,
+                          error=f"{_NO_SANDBOX} (editor takes no command_prefix)")
+    extra: dict[str, Any] = {"command_prefix": list(command_prefix)}
+    if "sandbox" in params:
+        extra["sandbox"] = True
+    return _EDITOR.edit(prompt, workspace, **kwargs, **extra)
 
 
 __all__ = ["set_editor", "set_editor_from_spec", "current_editor", "run"]

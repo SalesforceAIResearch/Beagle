@@ -119,7 +119,10 @@ def test_no_field_becomes_an_env_var() -> None:
     for name, (value, needs) in FIELDS.items():
         every.update(needs)
         every[name] = value
+    # proposer_sandbox is refused together with a lane rate (skill nodes only): check it alone.
+    sandbox = every.pop("proposer_sandbox")
     assert DarwinXConfig(**every).to_driver_env() == base
+    assert DarwinXConfig(proposer_sandbox=sandbox).to_driver_env() == base
 
 
 @pytest.mark.parametrize("kwargs,match", [

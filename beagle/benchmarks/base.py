@@ -458,6 +458,16 @@ class EvolveHooks:
         error: no repro without a tree)."""
         return None
 
+    def claimed_instructions(self, task_ids: list[str]) -> dict[str, str]:
+        """task -> instruction text, for DarwinX's ``proposer_sandbox`` (e.g. read from the
+        benchmark's task file, never from a trajectory).
+
+        Asked for the claimed and canary tasks before analyze and for each stage's claimed and
+        teacher tasks; each text is written to the stage's ``context/instructions/<task>.txt``.
+        Overridden, a task left blank stops the iteration (``missing_instruction``). The
+        default ({}) means the benchmark offers no instruction source: no file, no check."""
+        return {}
+
     def base_task_id(self, task_id: str) -> str:
         """The task a sample or variant id belongs to (OSWorld-V2 plugin: ``seen.base_task``)."""
         return task_id

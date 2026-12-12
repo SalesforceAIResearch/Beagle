@@ -372,7 +372,7 @@ class ClaudeCodeAgent(Agent, Editor):
             return str(cfg["effort"])
         return self.spec.model.reasoning_effort if self.spec.model else None
 
-    def stage_env(self) -> tuple[dict[str, str], list[str]]:
+    def stage_env(self, sandboxed: bool | None = None) -> tuple[dict[str, str], list[str]]:
         """The child env and the secret values to redact.
 
         Sandbox: ``os.environ`` plus the env file's URL/key (required) and the sandbox flags.
@@ -380,7 +380,7 @@ class ClaudeCodeAgent(Agent, Editor):
         Either way a configured ``base_url`` replaces the child's ``ANTHROPIC_BASE_URL``.
         """
         cfg = self.config or {}
-        sandboxed = self._sandboxed()
+        sandboxed = self._sandboxed() if sandboxed is None else sandboxed
         env_file = cfg.get("env_file")
         if sandboxed and not env_file:
             raise KeyError("claude-code sandbox needs env_file")
@@ -412,9 +412,13 @@ class ClaudeCodeAgent(Agent, Editor):
         extra_args: list[str] | None = None,
         log_path: str | Path | None = None,
         command_prefix: list[str] | None = None,
+        sandbox: bool = False,
     ) -> EditResult:
-        """Run ``instruction`` in ``workspace`` via ``claude -p`` (host or sandbox shape)."""
-        if self._sandboxed():
+        """Run ``instruction`` in ``workspace`` via ``claude -p`` (host or sandbox shape).
+
+        ``sandbox=True`` asks for the sandbox shape for this call (DarwinX ``proposer_sandbox``
+        passes it), as ``config.sandbox`` does for every call."""
+        if sandbox or self._sandboxed():
             return self._edit_sandboxed(instruction, workspace, plan_mode=plan_mode, model=model,
                                         timeout_s=timeout_s, extra_args=extra_args,
                                         log_path=log_path, command_prefix=command_prefix)
@@ -502,7 +506,7 @@ class ClaudeCodeAgent(Agent, Editor):
         mdl = self._model(model)
         try:
             thinking = _thinking(cfg.get("thinking"))
-            env, secrets = self.stage_env()
+            env, secrets = self.stage_env(sandboxed=True)
         except (OSError, KeyError, ValueError) as exc:
             # The message names the file or the key, never a value.
             return EditResult(exit_code=2, error=f"claude-code edit(): {exc}")

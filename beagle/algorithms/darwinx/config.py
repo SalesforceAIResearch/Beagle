@@ -616,6 +616,11 @@ class DarwinXConfig(AlgorithmConfig):
             if val is not None and not self.prompt_dir:
                 raise ValueError(f"{name} requires prompt_dir: the code and env lane templates "
                                  "(code_implement.md / env_implement.md) are not built in")
+        if self.proposer_sandbox and ((self.env_rate or 0.0) > 0.0
+                                      or (self.skill_rate is not None and self.skill_rate < 1.0)):
+            raise ValueError("proposer_sandbox supports skill nodes only (env_rate 0, skill_rate 1 "
+                             "or unset): the sandbox copies the code and env lane trees in and "
+                             "never copies an edit back to the worktree")
         if self.escalate_claimed and self.canary_escalate_k is None:
             raise ValueError("escalate_claimed requires canary_escalate_k: claimed tasks are "
                              "redrawn at that k")

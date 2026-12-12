@@ -1212,6 +1212,34 @@ def _looks_like_real_plan(text: str | None) -> bool:
     return not _invalid_plan_reasons(text)
 
 
+def load_stage_reads(log_path: Path, *, claude_code: bool = False) -> tuple[list, str | None]:
+    """``proposer_sandbox``: tool rows from a stage log and every retried attempt's log.
+
+    A retry moves the earlier attempt's log to ``<stem>.attempt<n><suffix>``
+    (``edit_driver.keep_attempt_log``); a denied read in any attempt must still
+    reject the stage. An unreadable log is ``unaudited``. With ``claude_code``
+    (the proposer is the Claude Code editor), a final log with no ``tool_use``
+    event is ``unaudited`` too: the parser does not know that stream.
+    """
+    from beagle.agents.core.edit_driver import attempt_logs
+
+    from .sandbox import files_from_log, has_claude_tool_events
+    path = Path(log_path)
+    rows: list = []
+    try:
+        for item in [*attempt_logs(path), path]:
+            if item.is_file():
+                text = item.read_text(errors="replace")
+                if claude_code and item == path and not has_claude_tool_events(text):
+                    # Fail closed on the final attempt. An earlier attempt that died
+                    # before any tool call is parsed as usual.
+                    return [], "unaudited"
+                rows.extend(files_from_log(text))
+    except OSError:
+        return [], "unaudited"
+    return rows, None
+
+
 def _make_logger(name: str, log_path: Path) -> logging.Logger:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger(name)
@@ -1260,6 +1288,17 @@ class SelfEvolvePipeline:
             raise ValueError(
                 "env_rate > 0 needs the benchmark's EvolveHooks.lane_scope('env') (the env lane's "
                 "scope and repro tree), but the benchmark gives none"
+            )
+        if cfg.proposer_sandbox and (
+                (cfg.env_rate is not None and float(cfg.env_rate) > 0.0)
+                or (cfg.skill_rate is not None and float(cfg.skill_rate) < 1.0)):
+            # The sandbox binds only the skill directory back into the worktree; the code and env
+            # lane trees are stripped copies with no copy-back (as in osworld-v2), so a code or
+            # env node's edits would be dropped without a trace.
+            raise ValueError(
+                "proposer_sandbox supports skill nodes only: a code or env node's edits stay in the "
+                "sandbox's copy of the lane tree and never reach the worktree; set env_rate to 0 "
+                "and skill_rate to 1 (or unset), or turn proposer_sandbox off"
             )
         # The supervisor pre-claims tasks against a specific pipeline_id, then
         # spawns the worker with `--pipeline-id <id>`. Honor that override so
@@ -4930,6 +4969,11 @@ class SelfEvolvePipeline:
             self._seen_gaps = []
         if self._heldout_check_on() and self._stop_for_heldout(i, outcome):
             return outcome
+        if self.cfg.proposer_sandbox:
+            self._pre_iter_sha = pre_iter_sha                         # _rollback_proposer_tree
+            self._lineage_tamper = set()                              # _restore_lineage_files
+            if self._stop_for_missing_instruction(i, outcome):
+                return outcome
         if self.cfg.near_miss_repair and i == 1:
             self._setup_repair_child()                               # R52: before analyze
         if self.cfg.lineage_history:
@@ -4940,19 +4984,28 @@ class SelfEvolvePipeline:
         if self.cfg.teacher_corpus and self._stop_for_teacher_block(i, outcome):
             return outcome
         self._save_prompt(i, "analyze", analyze_prompt)
-        analyze = meta_agent.run(
-            analyze_prompt,
-            workspace=self.worktree.eval_dir,
-            log_path=self.cursor_log_dir / f"iter_{i}_analyze.log",
-            model=self.cfg.meta_model,
-            plan_mode=True,
-            timeout_s=self.cfg.analyze_timeout_s,
-            reasoning_effort=self.cfg.meta_effort,
-        )
+        if self.cfg.proposer_sandbox:
+            analyze, breach = self._run_proposer(
+                i, "analyze", analyze_prompt,
+                plan_mode=True, timeout_s=self.cfg.analyze_timeout_s,
+                log_name=f"iter_{i}_analyze.log",
+            )
+        else:
+            analyze = meta_agent.run(
+                analyze_prompt,
+                workspace=self.worktree.eval_dir,
+                log_path=self.cursor_log_dir / f"iter_{i}_analyze.log",
+                model=self.cfg.meta_model,
+                plan_mode=True,
+                timeout_s=self.cfg.analyze_timeout_s,
+                reasoning_effort=self.cfg.meta_effort,
+            )
         if self._trace_stats_on():
             self._write_trace_stats(i, analyze_prompt, analyze)
         if self._lineage_files_on():
             self._note_seen_prompt()
+        if self.cfg.proposer_sandbox and self._stop_for_sandbox(i, outcome, breach):
+            return outcome
         if analyze.error:
             self._effort_append(
                 f"### Iteration {i}\n\n**analyze failed**: {analyze.error}\n"
@@ -5015,15 +5068,26 @@ class SelfEvolvePipeline:
         implement_prompt = self._render_implement_prompt(i, plan_path, plan_text)
         self._save_prompt(i, "implement", implement_prompt)
         implement_log_path = self.cursor_log_dir / f"iter_{i}_implement.log"
-        implement = meta_agent.run(
-            implement_prompt,
-            workspace=self.worktree.eval_dir,
-            log_path=implement_log_path,
-            model=self.cfg.meta_model,
-            plan_mode=False,
-            timeout_s=self.cfg.implement_timeout_s,
-            reasoning_effort=self.cfg.meta_effort,
-        )
+        if self.cfg.proposer_sandbox:
+            implement, breach = self._run_proposer(
+                i, "implement", implement_prompt,
+                plan_mode=False, timeout_s=self.cfg.implement_timeout_s,
+                log_name=implement_log_path.name,
+            )
+            if implement is not None:
+                self._record_implement_output(i, implement, retry=False)
+            if self._stop_for_sandbox(i, outcome, breach):
+                return outcome
+        else:
+            implement = meta_agent.run(
+                implement_prompt,
+                workspace=self.worktree.eval_dir,
+                log_path=implement_log_path,
+                model=self.cfg.meta_model,
+                plan_mode=False,
+                timeout_s=self.cfg.implement_timeout_s,
+                reasoning_effort=self.cfg.meta_effort,
+            )
         if implement.error:
             self._effort_append(
                 f"### Iteration {i}\n\n**implement failed**: {implement.error}\n"
@@ -5044,15 +5108,26 @@ class SelfEvolvePipeline:
                 self.log.info("skill coverage send-back once: %s", note.replace("\n", " | "))
                 retry_prompt = implement_prompt + "\n\n" + note
                 self._save_prompt(i, "implement_retry", retry_prompt)
-                implement = meta_agent.run(
-                    retry_prompt,
-                    workspace=self.worktree.eval_dir,
-                    log_path=self.cursor_log_dir / f"iter_{i}_implement_retry.log",
-                    model=self.cfg.meta_model,
-                    plan_mode=False,
-                    timeout_s=self.cfg.implement_timeout_s,
-                    reasoning_effort=self.cfg.meta_effort,
-                )
+                if self.cfg.proposer_sandbox:
+                    implement, breach = self._run_proposer(
+                        i, "implement_retry", retry_prompt,
+                        plan_mode=False, timeout_s=self.cfg.implement_timeout_s,
+                        log_name=f"iter_{i}_implement_retry.log",
+                    )
+                    if implement is not None:
+                        self._record_implement_output(i, implement, retry=True)
+                    if self._stop_for_sandbox(i, outcome, breach):
+                        return outcome
+                else:
+                    implement = meta_agent.run(
+                        retry_prompt,
+                        workspace=self.worktree.eval_dir,
+                        log_path=self.cursor_log_dir / f"iter_{i}_implement_retry.log",
+                        model=self.cfg.meta_model,
+                        plan_mode=False,
+                        timeout_s=self.cfg.implement_timeout_s,
+                        reasoning_effort=self.cfg.meta_effort,
+                    )
                 if implement.error:
                     self._effort_append(f"### Iteration {i}\n\n**implement failed**: {implement.error}\n")
                     outcome.reason = f"implement failed: {implement.error}"
@@ -5063,28 +5138,32 @@ class SelfEvolvePipeline:
 
         # ─── Step 3: Review + test + commit ─────────────────────────
         self._persist_iteration_outcome(outcome, stage="review", outcome_name="running")
-        review_prompt = self._render_review_prompt(i, pre_iter_sha)
-        self._save_prompt(i, "review", review_prompt)
-        review_started = time.monotonic()
-        review = meta_agent.run(
-            review_prompt,
-            workspace=self.worktree.eval_dir,
-            log_path=self.cursor_log_dir / f"iter_{i}_review.log",
-            model=self.cfg.meta_model,
-            plan_mode=False,
-            timeout_s=self.cfg.review_timeout_s,
-            reasoning_effort=self.cfg.meta_effort,
-        )
-        outcome.review_duration_ms = int((time.monotonic() - review_started) * 1000)
-        outcome.review_error = review.error
-        if review.error:
-            self.log.warning("review reported error: %s (continuing)", review.error)
-        self.log.info(
-            "review finished in %.1fs (timeout=%s, error=%s)",
-            outcome.review_duration_ms / 1000,
-            outcome.review_timed_out,
-            review.error or "none",
-        )
+        if self.cfg.proposer_sandbox:
+            if self._sandboxed_review(i, outcome, pre_iter_sha):
+                return outcome
+        else:
+            review_prompt = self._render_review_prompt(i, pre_iter_sha)
+            self._save_prompt(i, "review", review_prompt)
+            review_started = time.monotonic()
+            review = meta_agent.run(
+                review_prompt,
+                workspace=self.worktree.eval_dir,
+                log_path=self.cursor_log_dir / f"iter_{i}_review.log",
+                model=self.cfg.meta_model,
+                plan_mode=False,
+                timeout_s=self.cfg.review_timeout_s,
+                reasoning_effort=self.cfg.meta_effort,
+            )
+            outcome.review_duration_ms = int((time.monotonic() - review_started) * 1000)
+            outcome.review_error = review.error
+            if review.error:
+                self.log.warning("review reported error: %s (continuing)", review.error)
+            self.log.info(
+                "review finished in %.1fs (timeout=%s, error=%s)",
+                outcome.review_duration_ms / 1000,
+                outcome.review_timed_out,
+                review.error or "none",
+            )
 
         # Did the agent commit anything?
         if self.cfg.lineage_history and not self._is_lane_node():
@@ -5857,15 +5936,25 @@ class SelfEvolvePipeline:
         )
         self._save_prompt(0, "select", prompt)
 
-        result = meta_agent.run(
-            prompt,
-            workspace=self.worktree.eval_dir,
-            log_path=self.cursor_log_dir / "select.log",
-            model=self.cfg.meta_model,
-            plan_mode=True,                    # read-only; orchestrator does the reset
-            timeout_s=self.cfg.picker_timeout_s,
-            reasoning_effort=self.cfg.meta_effort,
-        )
+        if self.cfg.proposer_sandbox:
+            # The select stage runs in its own sandbox like analyze / implement (osworld-v2).
+            result, breach = self._run_proposer(
+                0, "select", prompt, plan_mode=True,
+                timeout_s=self.cfg.picker_timeout_s, log_name="select.log",
+            )
+            if breach:
+                self.log.error("select sandbox %s", breach)
+                return None
+        else:
+            result = meta_agent.run(
+                prompt,
+                workspace=self.worktree.eval_dir,
+                log_path=self.cursor_log_dir / "select.log",
+                model=self.cfg.meta_model,
+                plan_mode=True,                    # read-only; orchestrator does the reset
+                timeout_s=self.cfg.picker_timeout_s,
+                reasoning_effort=self.cfg.meta_effort,
+            )
         if result.error:
             self.log.warning("phase4: cursor-agent failed: %s", result.error)
             return None
@@ -6515,6 +6604,446 @@ class SelfEvolvePipeline:
                 bucket = []
                 setattr(self, name, bucket)
             bucket.extend(rows)
+
+    # ─── Proposer sandbox (``proposer_sandbox``; off by default). With it off, analyze, implement,
+    # review, select and learnings call ``meta_agent.run`` in the eval worktree exactly as before
+    # and nothing below runs. With it on, each of them runs through ``_run_proposer`` in a per-stage sandbox
+    # (``sandbox.py`` / ``sandbox_enter.py``), the reads audit can reject the iteration, and the
+    # review path commits the staged scope (the sandbox has no ``.git``).
+
+    def _run_proposer(self, i: int, stage: str, prompt: str, *, plan_mode: bool, timeout_s: int, log_name: str):
+        """``_run_proposer_in_sandbox`` with the lineage files (SEEN.json, HELDOUT.json) out of
+        the worktree for the whole stage (the skill directory is a live bind into the sandbox),
+        so the proposer can neither read nor edit them (R27). A file present after the stage was
+        written by the proposer: recorded for the lint, then replaced by the saved bytes."""
+        hidden = self._hide_lineage_files()
+        try:
+            return self._run_proposer_in_sandbox(i, stage, prompt, plan_mode=plan_mode,
+                                                 timeout_s=timeout_s, log_name=log_name)
+        finally:
+            self._restore_lineage_files(hidden)
+
+    def _hide_lineage_files(self) -> dict[str, bytes | None]:
+        saved: dict[str, bytes | None] = {}
+        if self.__dict__.get("worktree") is None:
+            return saved
+        monet = Path(self.worktree.monet_dir)
+        for rel in self._lineage_files().files:
+            path = monet / rel
+            saved[rel] = path.read_bytes() if path.is_file() else None
+            if path.exists():
+                path.unlink()
+        return saved
+
+    def _restore_lineage_files(self, saved: dict[str, bytes | None]) -> None:
+        if self.__dict__.get("worktree") is None:
+            return
+        monet = Path(self.worktree.monet_dir)
+        tampered = self.__dict__.get("_lineage_tamper")
+        if tampered is None:
+            tampered = set()
+            self._lineage_tamper = tampered
+        for rel, body in saved.items():
+            path = monet / rel
+            if path.exists():
+                tampered.add(rel)
+                self.log.error("proposer wrote %s during a stage; restoring the pipeline's copy", rel)
+                path.unlink()
+            if body is not None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(body)
+
+    def _sandbox_rules_block(self) -> str:
+        """The sandbox rules for the analyze / implement prompts (``sandbox.sandbox_rules_block``);
+        "" with ``proposer_sandbox`` off, so the default prompts are unchanged. Edit roots: the
+        skill root, plus ``hooks.lane_scope(lane)["allow"]`` for a code or env node. Owned files:
+        the lineage files the stage hides (SEEN / HELDOUT) and the PROVENANCE sidecars."""
+        if not self.cfg.proposer_sandbox:
+            return ""
+        from . import sandbox as sb
+        from .lineage_files import HELDOUT_NAME, PROVENANCE_NAME, SEEN_NAME
+        roots = [self._skill_root()]
+        lane = "env" if self._is_env_node() else "code" if self._is_code_node() else None
+        if lane is not None:
+            roots += [p for p in (self._lane_scope(lane).get("allow") or []) if p not in roots]
+        return sb.sandbox_rules_block(roots, [SEEN_NAME, HELDOUT_NAME, PROVENANCE_NAME])
+
+    def _sandbox_policy(self):
+        """The host-specific sandbox settings: ``sandbox_hide_paths`` / ``sandbox_strip_globs``."""
+        from .sandbox import Policy
+        return Policy.from_config(self.cfg.sandbox_hide_paths, self.cfg.sandbox_strip_globs)
+
+    def _sandbox_layout(self) -> tuple[str, list[str]]:
+        """(bind, mirror): the evolvee's skill directory (bound into the stage, so edits land in
+        the worktree) and the lane trees (the first component of each ``allow`` prefix of
+        ``hooks.lane_scope("code")`` / ``("env")``; copied in read-for-context, host paths
+        stripped, never copied back — which is why pipeline start refuses proposer_sandbox with
+        a code or env lane)."""
+        bind = self._skill_root()
+        mirror: list[str] = []
+        for lane in ("code", "env"):
+            for prefix in self._lane_scope(lane).get("allow") or []:
+                top = prefix.strip("/").split("/", 1)[0]
+                if top and top != bind and top not in mirror:
+                    mirror.append(top)
+        return bind, mirror
+
+    def _sandbox_instructions(self, tasks: list[str]) -> dict[str, str] | None:
+        """task -> instruction text for the stage's ``context/instructions/``: what
+        ``_stop_for_missing_instruction`` read, else ``hooks.claimed_instructions``. {} with the
+        default hooks (no instruction source); None when a task's text is blank or the hook
+        fails."""
+        if not self._hook_on("claimed_instructions"):
+            return {}
+        known = dict(self.__dict__.get("_instructions") or {})
+        wanted = list(dict.fromkeys(str(t) for t in tasks))
+        lookup = [t for t in wanted if not str(known.get(t) or "").strip()]
+        try:
+            fetched = dict(self.hooks.claimed_instructions(lookup) or {}) if lookup else {}
+        except Exception as exc:  # noqa: BLE001 — no text is a missing instruction
+            self.log.error("claimed_instructions failed: %s: %s", type(exc).__name__, exc)
+            return None
+        out = {t: str(known.get(t) or fetched.get(t) or "") for t in wanted}
+        if any(not text.strip() for text in out.values()):
+            return None
+        return out
+
+    def _run_proposer_in_sandbox(self, i: int, stage: str, prompt: str, *, plan_mode: bool, timeout_s: int, log_name: str):
+        """Run one proposer stage inside the sandbox. Returns (result, breach).
+
+        breach is None, ``deny``, ``unavailable``, ``ineffective``, ``unaudited`` or
+        ``missing_instruction``. A deny is a sandbox_breach and must stop the iteration before
+        mini-eval.
+        """
+        from . import sandbox as sb
+        log_path = self.cursor_log_dir / log_name
+        monet = Path(self.worktree.monet_dir)
+        root = sb.SANDBOX_ROOT / self.pipeline_id / f"iter_{i}" / stage
+        failing = []
+        for task in list(self.claimed_tasks or []):
+            for _task_id, sample, reward, path in self._failing_samples(task):
+                if reward <= 0.99:
+                    failing.append((sample, Path(path)))
+        teachers = list(self.__dict__.get("_skill_teacher_files") or [])
+        # R47: canaries are evaluated, never shown: no instruction file for a canary that is not
+        # claimed (so no context/instructions/ entry and no SEEN entry for it).
+        instructions = self._sandbox_instructions(
+            [str(t) for t in (self.claimed_tasks or [])] + [str(t) for t, _p in teachers])
+        if instructions is None:
+            return None, "missing_instruction"
+        policy = self._sandbox_policy()
+        bind, mirror = self._sandbox_layout()
+        check_path = self.pipeline_log_dir / f"iter_{i}_sandbox_check.txt"
+        backend = str(meta_agent.active_backend() or "").replace("_", "-")
+        try:
+            if not bind:
+                raise RuntimeError("no skill directory to bind (skill_path_markers names none)")
+            sandbox, rewritten = sb.prepare_sandbox(
+                root, monet,
+                failing=failing,
+                teachers=teachers,
+                instructions=instructions,
+                prompt=prompt,
+                path_rewrites=[
+                    (str(self.campaign_dir), "context"),
+                    (str(self.worktree.eval_dir), "."),
+                ],
+                bind=bind, mirror=mirror, policy=policy,
+            )
+            self._note_sandbox_exposure(sandbox)
+            spec = sb.write_spec(sandbox, monet, policy=policy, stage=stage, backend=backend, bind=bind)
+            prefix = sb.command_prefix(spec)
+            with check_path.open("a", encoding="utf-8") as handle:
+                handle.write("wrapper: " + " ".join(prefix) + "\n")
+        except Exception as exc:  # noqa: BLE001
+            self.log.error("sandbox unavailable: %s", exc)
+            return None, "unavailable"
+        result = meta_agent.run(
+            rewritten,
+            workspace=sandbox,
+            log_path=log_path,
+            model=self.cfg.meta_model,
+            plan_mode=plan_mode,
+            timeout_s=timeout_s,
+            reasoning_effort=self.cfg.meta_effort,
+            command_prefix=prefix,
+            sandbox=True,
+        )
+        try:
+            inside = sandbox / "namespace_check.txt"
+            if inside.is_file():
+                with check_path.open("a", encoding="utf-8") as handle:
+                    handle.write(inside.read_text(encoding="utf-8"))
+            if result.exit_code == sb.SANDBOX_SETUP_EXIT:
+                self.log.error("sandbox setup failed for %s", stage)
+                return result, "unavailable"
+            if result.exit_code == sb.SANDBOX_INEFFECTIVE_EXIT:
+                self.log.error("sandbox not effective for %s", stage)
+                return result, "ineffective"
+            proof = check_path.read_text(encoding="utf-8") if check_path.is_file() else ""
+            if not sb.sandbox_stage_effective(proof, stage):
+                self.log.error("sandbox check missing or not empty for %s", stage)
+                return result, "ineffective"
+            opened, audit = load_stage_reads(log_path, claude_code=backend == "claude-code")
+            if audit:
+                self.log.error("reads audit unreadable for %s", stage)
+                return result, audit
+            report, denies = sb.reads_report(stage, opened, policy)
+            existing = self.pipeline_log_dir / f"iter_{i}_reads.txt"
+            previous = existing.read_text() if existing.is_file() else ""
+            self._write_stage(f"iter_{i}_reads.txt", previous + report)
+            if denies:
+                self.log.error("sandbox breach in %s: %s", stage, denies[:3])
+                return result, "deny"
+            return result, None
+        finally:
+            stage_home = sandbox / "home"
+            if stage_home.exists():
+                shutil.rmtree(stage_home, ignore_errors=True)
+
+    def _stop_for_missing_instruction(self, i: int, outcome) -> bool:
+        """Read the claimed and canary tasks' instructions (``hooks.claimed_instructions``)
+        before analyze. An empty instruction aborts before the stage. The text is not taken
+        from a trajectory. With the default hooks there is no instruction source: no check."""
+        if not self._hook_on("claimed_instructions"):
+            return False
+        canaries = [str(task) for task in (self.cfg.guard_canary_tasks or [])]
+        needed = list(dict.fromkeys([str(task) for task in (self.claimed_tasks or [])] + canaries))
+        try:
+            got = dict(self.hooks.claimed_instructions(needed) or {})
+        except Exception as exc:  # noqa: BLE001 — no text is a missing instruction
+            self.log.error("claimed_instructions failed: %s: %s", type(exc).__name__, exc)
+            got = {}
+        texts = {task: str(got.get(task) or "") for task in needed}
+        self._instructions = texts
+        missing = [task for task, text in texts.items() if not text.strip()]
+        if not missing:
+            return False
+        self.log.error("missing instruction: %s", " ".join(missing))
+        outcome.reason = "missing_instruction"
+        self._write_decision(i, "reject missing_instruction")
+        self._persist_iteration_outcome(
+            outcome, stage="analyze", outcome_name="missing_instruction",
+        )
+        return True
+
+    def _rollback_proposer_tree(self) -> None:
+        """Return the worktree to the pre-iteration commit and drop stray edits.
+
+        ``reset_to`` drops tracked changes. Untracked files under the skill directory and the
+        lane trees are removed so the next iteration starts clean.
+        """
+        sha = self.__dict__.get("_pre_iter_sha")
+        if not sha or self.__dict__.get("worktree") is None:
+            return
+        monet = Path(self.worktree.monet_dir)
+        worktree.reset_to(monet, sha)
+        bind, mirror = self._sandbox_layout()
+        roots = [r for r in [bind, *mirror] if r]
+        if roots:
+            subprocess.run(
+                ["git", "-C", str(monet), "clean", "-fd", "--", *roots],
+                check=False, capture_output=True, text=True,
+            )
+
+    def _stop_for_sandbox(self, i: int, outcome, breach: str | None) -> bool:
+        if breach == "deny":
+            outcome.reason = "sandbox_breach"
+            outcome.reverted = True
+            self._rollback_proposer_tree()
+            self._write_decision(i, "reject sandbox_breach")
+            self._persist_iteration_outcome(
+                outcome, stage="guard", outcome_name="sandbox_breach",
+            )
+            return True
+        if breach == "unavailable":
+            outcome.reason = "sandbox unavailable"
+            self._write_decision(i, "reject sandbox_unavailable")
+            self._persist_iteration_outcome(
+                outcome, stage="guard", outcome_name="sandbox_unavailable",
+            )
+            return True
+        if breach == "ineffective":
+            outcome.reason = "sandbox_not_effective"
+            outcome.reverted = True
+            self._rollback_proposer_tree()
+            self._write_decision(i, "reject sandbox_not_effective")
+            self._persist_iteration_outcome(
+                outcome, stage="guard", outcome_name="sandbox_not_effective",
+            )
+            return True
+        if breach == "unaudited":
+            outcome.reason = "sandbox_unaudited"
+            self._write_decision(i, "reject sandbox_unaudited")
+            self._persist_iteration_outcome(
+                outcome, stage="guard", outcome_name="sandbox_unaudited",
+            )
+            return True
+        if breach == "missing_instruction":
+            outcome.reason = "missing_instruction"
+            self._write_decision(i, "reject missing_instruction")
+            self._persist_iteration_outcome(
+                outcome, stage="analyze", outcome_name="missing_instruction",
+            )
+            return True
+        return False
+
+    def _record_implement_output(self, i: int, implement, *, retry: bool) -> None:
+        kind = "implement_retry_output" if retry else "implement_output"
+        self._save_prompt(i, kind, getattr(implement, "text", None) or "")
+
+    def _sandboxed_review(self, i: int, outcome, pre_iter_sha: str) -> bool:
+        """Step 3 under ``proposer_sandbox``. True: the iteration stops (a sandbox breach).
+
+        The review stage runs in the sandbox, which has no .git, so a review agent cannot
+        commit. Env and skill nodes commit the staged scope here instead; code nodes keep the
+        review stage, retried once on a timeout with the diff only."""
+        self._stage_allowed_scope()
+        if self._is_env_node() or not self._is_code_node():
+            kind = "env" if self._is_env_node() else "skill"
+            self.log.info("review: disabled for %s nodes", kind)
+            outcome.review_error = f"review: disabled for {kind} nodes"
+            outcome.review_duration_ms = 0
+            self._commit_staged_scope(i)
+            return False
+        review_prompt = self._render_review_prompt(i, pre_iter_sha)
+        self._save_prompt(i, "review", review_prompt)
+        review_started = time.monotonic()
+        review, breach = self._run_proposer(
+            i, "review", review_prompt,
+            plan_mode=False, timeout_s=self.cfg.review_timeout_s,
+            log_name=f"iter_{i}_review.log",
+        )
+        if self._stop_for_sandbox(i, outcome, breach):
+            return True
+        if review is not None and self._review_is_timeout(review.error):
+            self.log.info("review timed out; retry once at 300s with the diff only")
+            self._stage_allowed_scope()
+            review, breach = self._run_proposer(
+                i, "review_retry", self._review_diff_only_prompt(pre_iter_sha),
+                plan_mode=False, timeout_s=300,
+                log_name=f"iter_{i}_review_retry.log",
+            )
+            if self._stop_for_sandbox(i, outcome, breach):
+                return True
+        if review is None:
+            return False
+        outcome.review_duration_ms = int((time.monotonic() - review_started) * 1000)
+        if self._review_is_timeout(review.error):
+            self.log.info("review: skipped (timeout)")
+            outcome.review_error = "review: skipped (timeout)"
+            self._stage_allowed_scope()
+            self._commit_staged_scope(i)
+        else:
+            outcome.review_error = review.error
+            if review.error:
+                self.log.warning("review reported error: %s (continuing)", review.error)
+        self.log.info(
+            "review finished in %.1fs (timeout=%s, error=%s)",
+            outcome.review_duration_ms / 1000,
+            outcome.review_timed_out,
+            outcome.review_error or "none",
+        )
+        return False
+
+    def _review_is_timeout(self, error: str | None) -> bool:
+        err = (error or "").lower()
+        return "timed out" in err or "timeout after" in err
+
+    def _allowed_scope_roots(self) -> list[str]:
+        """Directories this node may add: an env or code node's ``lane_scope`` ``allow``
+        prefixes, else the evolvee's skill-path markers that name a directory."""
+        if self._is_env_node() or self._is_code_node():
+            scope = self._lane_scope("env" if self._is_env_node() else "code")
+            raw = list(scope.get("allow") or [])
+        else:
+            raw = [m for m in generalization._surface_paths("DARWINX_GATE_SKILL_PATH_MARKERS", ())
+                   if m.endswith("/") and not m.startswith("/")]
+            if not raw and self._skill_root():
+                raw = [self._skill_root()]
+        roots: list[str] = []
+        for part in raw:
+            root = str(part).strip().strip("/")
+            if root and root not in roots:
+                roots.append(root)
+        return roots
+
+    def _stage_allowed_scope(self) -> None:
+        """Stage every file under the allowed scope, including new untracked files. A code
+        node's ``deny`` prefixes are unstaged again."""
+        if self.__dict__.get("worktree") is None:
+            return
+        monet = Path(self.worktree.monet_dir)
+        roots = [r for r in self._allowed_scope_roots() if (monet / r).is_dir()]
+        if not roots:
+            return
+        proc = subprocess.run(
+            ["git", "-C", str(monet), "add", "--", *roots],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if self._is_code_node():
+            deny = [p.strip("/") for p in self._lane_scope("code").get("deny") or []]
+            if deny:
+                subprocess.run(
+                    ["git", "-C", str(monet), "reset", "-q", "--", *deny],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+        self.log.info("staged allowed scope %s rc=%s", ",".join(roots), proc.returncode)
+
+    def _commit_staged_scope(self, iteration: int) -> None:
+        """Commit the index when review did not. Empty index is a no-op."""
+        if self.__dict__.get("worktree") is None:
+            return
+        monet = str(self.worktree.monet_dir)
+        quiet = subprocess.run(
+            ["git", "-C", monet, "diff", "--cached", "--quiet"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if quiet.returncode == 0:
+            return
+        msg = (
+            f"Keep the iteration {iteration} edit under the allowed scope.\n\n"
+            "The review step did not commit these files.\n"
+        )
+        proc = subprocess.run(
+            ["git", "-C", monet, "commit", "-m", msg],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.log.info("scope commit rc=%s", proc.returncode)
+        if proc.returncode != 0:
+            self.log.info("scope commit stderr: %s", (proc.stderr or "")[:300])
+
+    def _review_diff_only_prompt(self, base: str) -> str:
+        """Second review: the diff, with no transcript and no log paths."""
+        monet = str(self.worktree.monet_dir)
+        diff = subprocess.run(
+            ["git", "-C", monet, "diff", base],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+        staged = subprocess.run(
+            ["git", "-C", monet, "diff", "--cached"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+        body = (diff + "\n" + staged).strip()
+        if len(body) > 60000:
+            body = body[:60000] + "\n...[diff truncated]"
+        return (
+            "Review this diff only. Do not read transcripts or logs.\n"
+            "Commit it if it stays inside the allowed scope.\n\n"
+            + (body or "(empty diff)")
+        )
 
     def _write_seen(self, base: str) -> None:
         """SEEN.json = the parent's (at ``base``) + this pipeline's entries; HELDOUT.json frozen
@@ -7711,6 +8240,7 @@ class SelfEvolvePipeline:
             or self._hook_on("edit_lint") or self._hook_on("lint_rules_text")
             or self._hook_on("related_apps")
             or self._is_lane_node()
+            or self.cfg.proposer_sandbox
         )
 
     def _render_analyze_with_extras(self, i: int, template: str, trials: list,
@@ -7726,7 +8256,8 @@ class SelfEvolvePipeline:
         )
         if self._is_lane_node():
             # A lane node reads its own template only: no skill evidence appended.
-            return cursor_agent.render_prompt(self._template_path(template), self._lane_context(ctx))
+            return (cursor_agent.render_prompt(self._template_path(template), self._lane_context(ctx))
+                    + self._sandbox_rules_block())
         if self.cfg.lineage_history or self.cfg.near_miss_repair:
             ctx = self._with_lineage_blocks(ctx)
         ctx = self._with_evidence_context(ctx)
@@ -7740,7 +8271,8 @@ class SelfEvolvePipeline:
         # Dual supervision INTO THE PROPOSER PROMPT (teacher SFT + self-contrast RL).
         # These were previously only reaching the GATE via analyze_digest_block; the
         # proposer never saw them. Append here so the proposer can actually use them.
-        return _analyze_prompt + self._dual_supervision_block() + self._evidence_blocks()
+        return (_analyze_prompt + self._dual_supervision_block() + self._evidence_blocks()
+                + self._sandbox_rules_block())
 
     def _dual_supervision_block(self) -> str:
         """Teacher (SFT) + self-contrast (RL) reference blocks for the claimed tasks,
@@ -7776,12 +8308,14 @@ class SelfEvolvePipeline:
     def _render_implement_with_extras(self, template: str, ctx: dict) -> str:
         """``_render_implement_prompt`` when :meth:`_prompt_extras_on`."""
         if self.cfg.pipeline_kind != "regression_resolve" and self._is_lane_node():
-            return cursor_agent.render_prompt(self._template_path(self._lane_template()),
-                                              self._lane_context(ctx))
+            return (cursor_agent.render_prompt(self._template_path(self._lane_template()),
+                                               self._lane_context(ctx))
+                    + self._sandbox_rules_block())
         if self.cfg.lineage_history or self.cfg.near_miss_repair:
             ctx = self._with_lineage_blocks(ctx)
         ctx = self._with_evidence_context(ctx)
-        return self._append_unplaced(cursor_agent.render_prompt(self._template_path(template), ctx), ctx)
+        return (self._append_unplaced(cursor_agent.render_prompt(self._template_path(template), ctx), ctx)
+                + self._sandbox_rules_block())
 
     def _render_review_prompt(self, i: int, pre_iter_sha: str) -> str:
         assert self.worktree
@@ -9195,15 +9729,25 @@ class SelfEvolvePipeline:
             },
         )
         self._save_prompt(0, "learnings", prompt)
-        result = meta_agent.run(
-            prompt,
-            workspace=self.worktree.eval_dir,
-            log_path=self.cursor_log_dir / "learnings.log",
-            model=self.cfg.meta_model,
-            plan_mode=True,                # learnings is read-only synthesis
-            timeout_s=self.cfg.picker_timeout_s,
-            reasoning_effort=self.cfg.meta_effort,
-        )
+        if self.cfg.proposer_sandbox:
+            # The learnings stage runs in its own sandbox like analyze / implement (osworld-v2).
+            result, breach = self._run_proposer(
+                0, "learnings", prompt, plan_mode=True,
+                timeout_s=self.cfg.picker_timeout_s, log_name="learnings.log",
+            )
+            if breach:
+                self.log.error("learnings sandbox %s", breach)
+                return
+        else:
+            result = meta_agent.run(
+                prompt,
+                workspace=self.worktree.eval_dir,
+                log_path=self.cursor_log_dir / "learnings.log",
+                model=self.cfg.meta_model,
+                plan_mode=True,                # learnings is read-only synthesis
+                timeout_s=self.cfg.picker_timeout_s,
+                reasoning_effort=self.cfg.meta_effort,
+            )
         if result.error:
             self.log.warning("learnings.md generation failed: %s", result.error)
             return

@@ -413,6 +413,17 @@ def test_rates_need_task_mean_and_a_fraction() -> None:
     assert DarwinXConfig().to_driver_env() == {}
 
 
+def test_config_refuses_proposer_sandbox_with_a_code_or_env_lane() -> None:
+    from beagle.algorithms.darwinx.config import DarwinXConfig
+    base = {"gate_basis": "task_mean", "prompt_dir": "/fx/prompts", "proposer_sandbox": True}
+    for fields in ({"env_rate": 0.2}, {"skill_rate": 0.0}, {"skill_rate": 0.5}):
+        with pytest.raises(ValueError, match="proposer_sandbox supports skill nodes only"):
+            DarwinXConfig(**base, **fields)
+    for fields in ({}, {"skill_rate": 1.0}, {"env_rate": 0.0}):
+        assert DarwinXConfig(**base, **fields).proposer_sandbox is True
+    assert DarwinXConfig(gate_basis="task_mean", prompt_dir="/fx/prompts", env_rate=0.2).env_rate == 0.2
+
+
 def test_rates_need_prompt_dir() -> None:
     from beagle.algorithms.darwinx.config import DarwinXConfig
     for name in ("skill_rate", "env_rate"):
@@ -487,6 +498,24 @@ def test_env_rate_without_an_env_scope_refuses_at_start(tmp_path, monkeypatch) -
 ])
 def test_pipeline_starts_when_the_env_lane_has_a_scope_or_is_off(tmp_path, monkeypatch, hooks, fields) -> None:
     p = _build(tmp_path, monkeypatch, hooks, **fields)
+    p.conn.close()
+
+
+@pytest.mark.parametrize("fields", [
+    {"env_rate": 0.2},
+    {"skill_rate": 0.0},
+    {"skill_rate": 0.5},
+    {"skill_rate": 1.0, "env_rate": 1.0},
+])
+def test_proposer_sandbox_with_a_code_or_env_lane_refuses_at_start(tmp_path, monkeypatch, fields) -> None:
+    # The sandbox copies the lane trees in and never copies them back: refuse, never drop edits.
+    with pytest.raises(ValueError, match=r"proposer_sandbox supports skill nodes only"):
+        _build(tmp_path, monkeypatch, EnvHooks(), proposer_sandbox=True, **fields)
+
+
+@pytest.mark.parametrize("fields", [{}, {"skill_rate": 1.0}, {"env_rate": 0.0}, {"skill_rate": 1.0, "env_rate": 0.0}])
+def test_proposer_sandbox_with_skill_nodes_only_starts(tmp_path, monkeypatch, fields) -> None:
+    p = _build(tmp_path, monkeypatch, EnvHooks(), proposer_sandbox=True, **fields)
     p.conn.close()
 
 
