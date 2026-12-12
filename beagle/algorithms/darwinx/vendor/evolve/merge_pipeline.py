@@ -304,8 +304,8 @@ class NodeMergePipeline:
         # Best-effort note on the proposer model the merge will use. Only the
         # cursor backend can be probed via `cursor-agent models`; for monet_code /
         # claude_code we just record the active backend + model (those backends
-        # validate themselves per-call — claude_code preflights its cc_setup
-        # translator on the first agent call, with actionable guidance on failure).
+        # validate themselves per-call — claude_code preflights its relay's /health
+        # on each call when a base URL is known, unless ``claude_code.health_check`` is false).
         backend = self.base.meta_backend
         if backend != "cursor":
             self._record_note({

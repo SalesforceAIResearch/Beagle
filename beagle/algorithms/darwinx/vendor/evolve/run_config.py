@@ -250,6 +250,30 @@ def activate_evolver_from_config(config_path: Path | str = DEFAULT_CONFIG_PATH):
         return None
 
 
+#: ``claude_code:`` block keys passed through to the Claude Code editor's config
+#: (``beagle.agents.claude_code``); ``reasoning_effort`` becomes its ``effort``.
+_CLAUDE_CODE_EDITOR_KEYS = ("bin", "timeout", "max_attempts", "backoff_base_s", "env_file",
+                            "base_url", "health_check", "extra_args")
+
+
+def load_claude_code_config(config_path: Path | str = DEFAULT_CONFIG_PATH) -> dict:
+    """The ``claude_code:`` YAML block as the Claude Code editor's config.
+
+    ``META_AGENT=claude_code`` builds ``beagle.agents.claude_code.ClaudeCodeAgent`` from this
+    (see ``meta_agent.run``). Keys: ``model`` (default opus-4-8), ``reasoning_effort`` (→
+    ``effort``), and the editor knobs in :data:`_CLAUDE_CODE_EDITOR_KEYS`; others are ignored.
+    """
+    block = _meta_block(config_path, "claude_code")
+    out: dict = {"model": _str_or_none(block.get("model")) or DEFAULT_CLAUDE_CODE_MODEL}
+    effort = _str_or_none(block.get("reasoning_effort"))
+    if effort is not None:
+        out["effort"] = effort
+    for key in _CLAUDE_CODE_EDITOR_KEYS:
+        if block.get(key) is not None:
+            out[key] = block[key]
+    return out
+
+
 def load_claude_code_model(config_path: Path | str = DEFAULT_CONFIG_PATH) -> str:
     """Claude Code proposer model. Optional ``claude_code.model``; default opus-4-8."""
     return _str_or_none(_meta_block(config_path, "claude_code").get("model")) \

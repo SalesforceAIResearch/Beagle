@@ -6,7 +6,7 @@ Two modes, resolved per call, so this one file works both standalone and hosted:
 
     cursor       -> cursor_agent.run         (reasoning effort lives in the model slug)
     monet_code   -> monet_code_agent.run     (--effort: none|low|medium|high|max)
-    claude_code  -> claude_code_agent.run    (--effort: low|medium|high|xhigh|max)
+    claude_code  -> beagle.agents.claude_code.ClaudeCodeAgent  (--effort: low|medium|high|xhigh|max)
 
 ``monet`` / ``claude`` are accepted as aliases. With the default ``cursor`` this module
 forwards **verbatim** to ``cursor_agent.run``, so behaviour is byte-identical to the
@@ -173,13 +173,56 @@ def run(*args: Any, reasoning_effort: str | None = None, **kwargs: Any):
 
     backend = active_backend()
     if backend == "claude_code":
-        from . import claude_code_agent
-        return claude_code_agent.run(*args, reasoning_effort=reasoning_effort, **kwargs)
+        return _run_claude_code(*args, reasoning_effort=reasoning_effort, **kwargs)
     if backend == "monet_code":
         from . import monet_code_agent
         return monet_code_agent.run(*args, reasoning_effort=reasoning_effort, **kwargs)
     from . import cursor_agent
     return cursor_agent.run(*args, **kwargs)
+
+
+def _run_claude_code(
+    prompt: str,
+    *,
+    workspace: Any,
+    log_path: Any,
+    model: str | None = None,
+    plan_mode: bool = False,
+    timeout_s: int | None = None,
+    reasoning_effort: str | None = None,
+    extra_args: list[str] | None = None,
+    **_ignored: Any,
+):
+    """``META_AGENT=claude_code``: one stage on the Claude Code editor, as a ``CursorResult``.
+
+    The editor (``beagle.agents.claude_code.ClaudeCodeAgent``, host shape) is built from the
+    campaign's ``claude_code:`` block (``run_config.load_claude_code_config``); the call's
+    ``reasoning_effort`` is its ``effort``. The project-root ``.env`` is loaded first, as the
+    retired ``claude_code_agent.run`` did (idempotent; host env wins over ``.env``).
+    """
+    from pathlib import Path
+
+    from beagle.agents.claude_code import ClaudeCodeAgent
+    from beagle.agents.core.spec import AgentSpec
+
+    from . import dotenv_loader, run_config
+    from .cursor_agent import DEFAULT_TIMEOUT_S, CursorResult
+
+    dotenv_loader.ensure_loaded()
+    config = run_config.load_claude_code_config(run_config.DEFAULT_CONFIG_PATH)
+    config.pop("effort", None)
+    if reasoning_effort is not None:
+        config["effort"] = reasoning_effort
+    editor = ClaudeCodeAgent(AgentSpec(name="claude-code", config=config))
+    result = editor.edit(
+        prompt, Path(workspace), plan_mode=plan_mode, model=model or config["model"],
+        timeout_s=timeout_s or DEFAULT_TIMEOUT_S, extra_args=extra_args, log_path=log_path,
+    )
+    return CursorResult(
+        text=result.text, exit_code=result.exit_code, duration_ms=result.duration_ms,
+        usage=dict(result.usage), tool_calls=list(result.tool_calls),
+        raw_log_path=Path(log_path), error=result.error,
+    )
 
 
 def _run_editor(editor: Any, *args: Any, **kwargs: Any):
