@@ -132,3 +132,10 @@ with every field at its default, DarwinX behaves as upstream (a golden replay pi
   task's instruction (`edit_lint.py`); the same rules are printed in the proposer's prompt.
 - Held-out tasks are frozen per lineage and never reach the proposer (not as claimed tasks,
   canaries, teachers, or lineage history).
+
+## 8. Cost notes
+
+The OpenGCUA harness as shipped sets a `cache_control` breakpoint near the end of the
+conversation, but the prefix it sends is not the same from one turn to the next, so each turn
+rewrites the whole context into the prompt cache; harness authors should cache only a prefix that
+stays the same across turns (system prompt, tool definitions) or turn `cache_control` off.
