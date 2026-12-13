@@ -158,9 +158,40 @@ def test_launcher_names_no_host_path() -> None:
         assert host not in text
 
 
+def _isolated_git_env(tmp_path: Path) -> dict:
+    """An environment in which git can only see repositories under ``tmp_path``.
+
+    Every inherited ``GIT_*`` variable is dropped: under ``git rebase --exec`` or a hook,
+    ``GIT_DIR`` / ``GIT_WORK_TREE`` point at the enclosing repository, and a ``git init`` or
+    ``git worktree add`` would then rewrite *that* repository's config instead of the scratch one.
+    Global/system config is hidden too, and discovery stops at ``tmp_path``.
+    """
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CEILING_DIRECTORIES=str(tmp_path), GIT_CONFIG_NOSYSTEM="1",
+               GIT_CONFIG_GLOBAL=os.devnull, HOME=str(tmp_path))
+    return env
+
+
+def _repo_git_state() -> tuple[bytes, list[str]] | None:
+    """The enclosing repository's shared config bytes and worktree list (None outside a checkout)."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    got = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                         capture_output=True, text=True, env=env)
+    if got.returncode != 0:
+        return None
+    common = Path(got.stdout.strip())
+    worktrees = subprocess.run(["git", "-C", str(ROOT), "worktree", "list", "--porcelain"],
+                               capture_output=True, text=True, env=env, check=True).stdout
+    return (common / "config").read_bytes(), sorted(l for l in worktrees.splitlines() if l.startswith("worktree "))
+
+
 def test_pin_re_runs_once_from_one_worktree(tmp_path) -> None:
     """--pin re-executes the launcher from <repo>/../beagle-runs/<sha12> exactly once; the pinned
-    launcher recognises its own tree (no second pin inside the pin)."""
+    launcher recognises its own tree (no second pin inside the pin). Every git call is confined to
+    ``tmp_path``: the repository this test lives in is never touched (its config bytes and worktree
+    list are asserted unchanged)."""
+    before = _repo_git_state()
+    env = _isolated_git_env(tmp_path)
     repo = tmp_path / "repo"
     (repo / "scripts" / "osworld_v2").mkdir(parents=True)
     (repo / "scripts" / "osworld_v2" / "launch_evolve.sh").write_text(LAUNCHER.read_text())
@@ -169,14 +200,21 @@ def test_pin_re_runs_once_from_one_worktree(tmp_path) -> None:
     stub.write_text("#!/bin/sh\necho /nonexistent/beagle/__init__.py\n")
     stub.chmod(0o755)
     git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(repo)]
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    subprocess.run(git + ["add", "-A"], check=True)
-    subprocess.run(git + ["commit", "-q", "-m", "x"], check=True)
-    got = subprocess.run(["bash", str(repo / "scripts/osworld_v2/launch_evolve.sh"), str(repo / "c.yaml"),
-                          "--pin", "--dry-run", "--python", str(stub)], cwd=repo, capture_output=True,
-                         text=True, timeout=60)
-    assert got.stdout.count("pin: re-running from") == 1, got.stdout + got.stderr
-    assert "beagle imports from outside" in got.stderr                # the stub, as intended
-    pins = list((tmp_path / "beagle-runs").iterdir())
-    assert len(pins) == 1 and not (pins[0] / "beagle-runs").exists()
-    subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(pins[0])], check=False)
+    try:
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env, cwd=tmp_path)
+        gitdir = subprocess.run(git + ["rev-parse", "--absolute-git-dir"], check=True, env=env,
+                                capture_output=True, text=True).stdout.strip()
+        assert Path(gitdir) == repo / ".git"                           # the scratch repo, nothing else
+        subprocess.run(git + ["add", "-A"], check=True, env=env)
+        subprocess.run(git + ["commit", "-q", "-m", "x"], check=True, env=env)
+        got = subprocess.run(["bash", str(repo / "scripts/osworld_v2/launch_evolve.sh"), str(repo / "c.yaml"),
+                              "--pin", "--dry-run", "--python", str(stub)], cwd=repo, capture_output=True,
+                             text=True, timeout=60, env=env)
+        assert got.stdout.count("pin: re-running from") == 1, got.stdout + got.stderr
+        assert "beagle imports from outside" in got.stderr            # the stub, as intended
+        pins = list((tmp_path / "beagle-runs").iterdir())
+        assert len(pins) == 1 and not (pins[0] / "beagle-runs").exists()
+        subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(pins[0])],
+                       check=False, env=env)
+    finally:
+        assert _repo_git_state() == before, "the test touched the enclosing repository"
