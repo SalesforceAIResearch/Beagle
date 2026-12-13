@@ -3,8 +3,9 @@
     .venv/bin/python -B tests/golden/gen_main_golden.py
 
 Writes ``tests/fixtures/golden_main/{MANIFEST.json,gate/*.json,prompts/*.json,prompts/*.txt}``.
-The case list is the FLAG_PLAN §E.5 matrix plus the existing-knob cases (fractional_gate,
-gate_escalate_k, priority_tasks, confirm_before_parent, guard_canary_count, reasoned_verdict).
+The case list is the gate matrix below (Layer 3 evolve and regression_resolve, final, Layer 2)
+plus the existing-knob cases (fractional_gate, gate_escalate_k, priority_tasks,
+confirm_before_parent, guard_canary_count, reasoned_verdict).
 ``tests/unit/test_golden_default_behaviour.py`` replays every case through the same harness and
 compares field by field. Regenerating on a later tree defeats the purpose: the files are the
 record of what origin/main did.
@@ -75,7 +76,7 @@ def res(cid: str, rewards: dict, **extra) -> dict:
 
 def gate_cases() -> list[dict]:
     c: list[dict] = []
-    # Layer-3, evolve (§E.5: 12)
+    # Layer-3, evolve (12)
     c.append(it("evolve_pass_claimed_gain", rewards=all_pass(claimed={"t-a": 1.0, "t-b": 1.0})))
     c.append(it("evolve_pass_no_claimed_gain", rewards=all_pass(claimed={"t-a": 0.0, "t-b": 0.0})))
     # The default pick for fx-pid/iteration 1 is [t-e, t-f, t-d]; one of them fails.
@@ -100,7 +101,7 @@ def gate_cases() -> list[dict]:
     c.append(it("evolve_global_edit_diff", rewards=all_pass(),
                 diff_text=("diff --git a/core/agent.js b/core/agent.js\n--- a/core/agent.js\n"
                            "+++ b/core/agent.js\n@@ -1 +1,2 @@\n const a = 1;\n+const b = 2;\n")))
-    # Layer-3, regression_resolve (§E.5: 6)
+    # Layer-3, regression_resolve (6)
     c.append(res("resolve_win_rate_below_half", {"r-a": 0.0, "r-b": 0.0, "r-c": 1.0,
                                                   "r-d": 1.0, "r-e": 1.0}))
     c.append(res("resolve_canary_failures_above_cap",
@@ -117,7 +118,7 @@ def gate_cases() -> list[dict]:
     c.append(res("resolve_reason_string_verbatim", {"r-a": 0.0, "r-b": 1.0, "r-c": 0.0,
                                                      "r-d": 0.0, "r-e": 1.0},
                  resolver={"max_canary_failures": 1}))
-    # Final (§E.5: 6 -> resolver_final x4, improved spec x4, task_deltas x3)
+    # Final (resolver_final x4, improved spec x4, task_deltas x3)
     for kind, si, imp, reg in (("evolve", True, ["x"], []), ("evolve", False, ["x"], []),
                                ("regression_resolve", True, ["x"], ["y"]),
                                ("regression_resolve", True, ["x", "z"], ["y"])):
@@ -138,7 +139,7 @@ def gate_cases() -> list[dict]:
                                  "child_solved": ["b"], "child_unsolved": ["a"]}),
     ):
         c.append({"id": f"task_deltas_{tag}", "seam": "task_deltas", "inputs": inp})
-    # Layer 2 (§E.5: 5)
+    # Layer 2 (5)
     c.append({"id": "scan_diff_claimed_name_literal", "seam": "scan_diff", "inputs": {
         "claimed_tasks": ["fix-git-history"],
         "diff_text": ("diff --git a/src/agent.py b/src/agent.py\n+++ b/src/agent.py\n"

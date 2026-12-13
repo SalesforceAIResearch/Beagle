@@ -1,5 +1,6 @@
 """gate_basis: task_mean: the mini-eval screen redraws a CLAIMED task whose pass rate is exactly
-1/3 or 2/3 at DARWINX_GATE_ESCALATE_K before the verdict (bf2fedc ``_run_mini_eval_screened``).
+1/3 or 2/3 at DARWINX_GATE_ESCALATE_K before the verdict (osworld-v2's
+``_run_mini_eval_screened``).
 Legacy keeps MAIN's borderline (0.34-0.67 score) re-run of every task; that path is also pinned
 by the golden ``mini_eval_screened`` cases.
 

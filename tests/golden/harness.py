@@ -8,8 +8,8 @@ stores that as ``expected``, and the replay compares it field by field.
 Seams:
 
 * ``run_iteration``: the whole ``SelfEvolvePipeline._run_iteration`` (the Layer-2 scan,
-  canary pick, the Layer-3 canary verdict and accept/revert). The stubs are exactly the MAIN
-  set in FLAG_PLAN §E.1 (see ``_STUBBED`` below): proposer stages, git, DB writes, eval
+  canary pick, the Layer-3 canary verdict and accept/revert). The stubs are exactly
+  origin/main's own set (see ``_STUBBED`` below): proposer stages, git, DB writes, eval
   archiving and the mini-eval job itself. The verdict code runs unstubbed.
   It also spies on ``_mixture_floor_allows`` (pass-through, :data:`_SPIED_RUN_ITERATION`) and,
   in reasoned-verdict cases, replaces the verdict's LLM call (:data:`_STUBBED_REASONED_VERDICT`).
@@ -65,7 +65,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 GOLDEN_DIR = ROOT / "tests" / "fixtures" / "golden_main"
 
-# The §E.1 stub table, by name. The replay must not stub anything else.
+# The run_iteration stub table, by name. The replay must not stub anything else.
 _STUBBED = (
     "worktree.head_sha", "worktree.commits_since", "worktree.diff_against", "worktree.reset_to",
     "meta_agent.run",
@@ -326,7 +326,7 @@ def _meta_agent_call(args: tuple, kw: dict, tmp: Path) -> dict:
 # ── seams ────────────────────────────────────────────────────────────────────
 
 def run_iteration(inp: dict, tmp: Path) -> dict:
-    """``_run_iteration(i)`` with the §E.1 stubs; returns the gate's observable outputs."""
+    """``_run_iteration(i)`` with the ``_STUBBED`` stubs; returns the gate's observable outputs."""
     m = modules()
     pl = m.pl
     rec: dict[str, Any] = {"reset_to": 0, "mini_eval_calls": 0, "mini_eval_tasks": [],

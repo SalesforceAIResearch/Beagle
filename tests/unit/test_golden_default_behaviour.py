@@ -4,20 +4,20 @@ The fixtures under ``tests/fixtures/golden_main/`` were written by
 ``tests/golden/gen_main_golden.py`` on origin/main 73e112f, before any other change on this
 branch. Each case is replayed through the same harness (``tests/golden/harness.py``) with every
 ``DARWINX_*`` key and ``META_AGENT`` cleared and only the case's own config applied. The stub
-set is the MAIN set of FLAG_PLAN §E.1 and nothing else; there is no xfail list.
+set is the harness's ``_STUBBED`` table (origin/main's own stub set) and nothing else; there is no
+xfail list.
 
-Known divergences of the osworld-v2 branch (bf2fedc), measured by replaying these files on a
+Known divergences of the osworld-v2 branch, measured by replaying these files on a
 copy of that tree with every new field unset: 31 of 51 cases fail. They are listed for the
 reviewer, not encoded as expected failures; each is why that behaviour has to land behind a field
 whose default reproduces MAIN:
 
 * 24 run_iteration / resolver cases: ``_run_iteration`` reads ``memory/HELDOUT.json`` through
   git (osworld_v2 ``seen.py``) before the gate runs, so the iteration raises on a tree without
-  one. Behind it, by reading (FLAG_PLAN §E.4), the gate itself differs: a canary fails on
+  one. Behind it, by reading the code, the gate itself differs: a canary fails on
   ``mean < parent k-sample mean - margin`` rather than ``reward < 1.0``; a non-resolver node goes
   through the skill/code/env gate and needs a claimed task to rise by >= 0.10 (so
-  evolve_pass_no_claimed_gain reverts); the reasoned verdict is consulted only on that path
-  (commit 8f3df07); the final keep uses the claimed-means rule, not ``score > parent``.
+  evolve_pass_no_claimed_gain reverts); the reasoned verdict is consulted only on that path; the final keep uses the claimed-means rule, not ``score > parent``.
 * 5 prompt cases: the builders read ``_env_node`` / ``_code_node`` (new state), and the analyze
   prompt always appends the teacher, failing-trace and self-contrast blocks
   (self_contrast_traces defaults to True there).
