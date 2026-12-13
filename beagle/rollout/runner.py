@@ -310,6 +310,7 @@ class Runner:
             summary = rr.benchmark_summary(
                 rows, score=report.score, job_dir=_job_dir(rows, run_dir),
                 wall_time_sec=time.monotonic() - g0,
+                num_unmeasured=getattr(report, "num_unmeasured", None),
             )
             return name, group_results, rows, summary
 

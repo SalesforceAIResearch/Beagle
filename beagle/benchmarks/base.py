@@ -73,6 +73,9 @@ class GradeReport:
     score: float = 0.0
     eval_dir: Path | None = None
     per_task: dict[str, Any] = field(default_factory=dict)
+    #: Tasks the grader could not measure (no score: infra, never a zero). None = the grader does
+    #: not report it; a number lands in run.json's per-benchmark summary.
+    num_unmeasured: int | None = None
 
 
 class TaskSource(ABC):

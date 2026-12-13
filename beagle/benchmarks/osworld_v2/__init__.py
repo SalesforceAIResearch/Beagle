@@ -544,6 +544,29 @@ def _outcome(task: Task, root: Path) -> TaskResult:
 
 
 
+def _finish_episode(result: TaskResult, task: Task, agent, native: Path) -> None:
+    """Post-job, per episode (docs/onboarding-an-agent.md §3.2/§3.3): ``result.tokens`` from the
+    evolvee adapter's ``episode_usage`` (its own ``harness_trace.json`` shape, four buckets), and
+    ``<episode>/agent/trajectory.json`` (ATIF) from the runner's ``traj.jsonl``. Best effort:
+    an adapter without a usage parser leaves ``tokens`` empty; a failed conversion is logged."""
+    folder = _task_dir(native, task.task_id)
+    if folder is None:
+        return
+    usage = None
+    parse = getattr(agent, "episode_usage", None)
+    if callable(parse):
+        try:
+            usage = parse(folder)
+        except Exception:  # noqa: BLE001 — a parse miss must never fail the run
+            usage = None
+    if usage is not None:
+        result.tokens = usage.to_token_counts()
+    from beagle.benchmarks.osworld_v2.atif import write_episode_trajectory
+    write_episode_trajectory(folder, instruction=str(getattr(task, "instruction", "") or ""),
+                             agent_name=str(getattr(agent, "name", "") or ""),
+                             model_name=str(_OPTIONS.get("model") or "") or None, usage=usage)
+
+
 def runner_num_envs(configured) -> int:
     """R41: the runner's --num_envs is the configured value, up to the launcher's VM cap
     (``eval_lock.config_env_cap(options.vm_cap)``, 15 by default). Above it the eval is refused,
@@ -922,6 +945,7 @@ class OSWorldV2Harness(NativeRunnerHarness):
                 result.error = f"INFRA: runner exit {proc.returncode}"
                 result.status = RolloutStatus.FAILED
                 result.reward = None
+            _finish_episode(result, task, agent, native)
             _write_task_record(result, run_dir, seen=seen_by_task.get(task.task_id))
             yield result
 
@@ -965,8 +989,8 @@ class OSWorldV2Grader(InBandGrader):
             score=score,
             eval_dir=run_dir,
             per_task=per_task,
+            num_unmeasured=len(unmeasured),
         )
-        report.num_unmeasured = len(unmeasured)
         return report
 
 
