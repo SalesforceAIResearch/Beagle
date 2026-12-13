@@ -1,0 +1,117 @@
+# OSWorld-V2 env-lane evolution with DarwinX (template).
+#
+# Every node is an env node (env_rate 1.0): the proposer writes env/*.patch against the evolvee's
+# harness/ plus env/test_*.py reproductions; the gate applies the patches to the parent's and the
+# node's harness/ and requires the reproduction to fail on the parent and pass on the node, then
+# runs the usual per-task gate. proposer_sandbox stays off: the sandbox only binds the skill
+# directory back, so an env node's edits would never reach the worktree (pipeline start refuses
+# the combination). Replace every <...> and /path/to/... before launching:
+#
+#   scripts/osworld_v2/launch_evolve.sh examples/osworld_v2/evolve_env_lane.yaml --dry-run
+run:
+  dir: results
+  name: osworld-v2-env-evolve
+  runtime: benchmark-managed    # the OSWorld-V2 runner starts its own guests; the host only drives them
+  parallelism: 8
+
+evolvee:
+  harness:
+    name: opengcua              # any registered overlay: opengcua, vanilla, agent-s3
+    source:
+      repo: https://github.com/<your-org>/opengcua-evolvee.git   # your experiment copy
+      ref: <40-char commit of the root node>
+      dir: /path/to/evolvee/opengcua-checkout                   # a checkout of that repo for this run
+      entrypoint: harness/agent.py
+  model:
+    name: <evolvee model id>
+  provider: {type: direct, name: anthropic}
+  effort: max
+  max_turns: 200
+
+evolver:
+  harness:
+    name: claude-code
+  model:
+    name: <proposer model id>
+  extra_args:
+    claude_code_args:
+      thinking: "on"
+      env_file: ~/.claude-proposer-env           # mode-600 file with ANTHROPIC_BASE_URL / ANTHROPIC_API_KEY
+      # base_url: http://127.0.0.1:<port>        # optional: a loopback relay for the proposer
+
+algorithm:
+  name: darwinx
+  hparams:
+    total_steps: 4
+    max_loop_iters: 1
+    n_failure_tasks: 4
+    mini_eval_k_samples: 3
+    infra_retries: 1
+    confirm_before_parent: false
+    fullset_metric: avg
+    guard_enabled: true
+    guard_canary_count: 2
+    guard_canary_tasks: ["<canary task id>", "<canary task id>"]
+    lineage_heldout_tasks: ["<held-out task id>", "<held-out task id>"]
+    lineage_heldout_source: "declared before the first node"
+    anti_cheat: true
+    # The OSWorld-V2 gate (docs/benchmarks/osworld_v2.md "Differences from upstream DarwinX").
+    gate_basis: task_mean
+    gate_tolerance: parent_sd
+    final_keep_rule: claimed
+    canary_escalate_k: 3
+    escalate_claimed: true
+    rerun_allzero_parent_min: 0.8
+    claim_active_failing_only: true
+    near_miss_repair: true
+    step_error_tolerance: 3
+    lineage_history: true
+    self_contrast_traces: true
+    failing_claimed_traces: true
+    infra_abort_rate: 0.20
+    task_id_match: token
+    prompt_dir: beagle/benchmarks/osworld_v2/prompts
+    # lineage_results_root: /path/to/results       # read every campaign's runs under this root
+    skill_path_markers: memory/
+    evolvee_label: opengcua
+    proposer_sandbox: false                    # refused with env_rate > 0 (no copy-back of env/)
+    env_rate: 1.0
+    env_target: "<the env failure this run fixes>"
+    env_target_doc: "env/*.patch changes the evolvee's harness/ only through patches; env/test_*.py reproduces the failure (exit 1 on the parent, 0 on the node)."
+data:
+  - benchmark: osworld-v2
+    tasks: ["<claimed task id>", "<claimed task id>", "<canary task id>", "<canary task id>"]
+    num_samples: 3
+    options:
+      tree: /path/to/osworld-v2-tree                     # your OSWorld-V2 checkout (never edited)
+      tasks_file: /path/to/osworld-v2-tree/evaluation_examples/test_v2.json
+      python: /path/to/osworld-v2-tree/.venv/bin/python   # the tree's own interpreter (runs the runner)
+      cache_dir: /path/to/osworld-v2-tree/cache
+      env_gate_python: /path/to/osworld-v2-tree/.venv/bin/python   # runs env/test_*.py against each harness/
+      agent: harness.agent:HarnessAgent
+      watcher: beagle/benchmarks/osworld_v2/osw_watch.py
+      num_envs: 8
+      vm_cap: 16                                    # guests you may run at once (one is kept aside)
+      priority_tasks: ["<claimed task id>", "<claimed task id>"]   # run first; the launcher's overlap check reads them
+      memory_enabled: "on"
+      memory_dir: evolvee/memory
+      thinking: "off"
+      model: <evolvee model id>
+      effort: max
+      no_thinking: "true"
+      headless: "true"
+      save_model_eval_raw_info: "true"
+      max_tokens: 16000
+      max_steps: 200
+      agentic_max_turns: 200
+      agentic_wallclock_budget_s: 7200
+      provider_name: aws
+      region: <aws region>
+      snapshot_name: <your own OSWorld-V2 guest image id>
+      volume_size: 60
+      observation_type: screenshot
+      action_space: claude_computer_use
+      eval_version: v2
+      client_password_env: OSWORLD_CLIENT_PASSWORD  # the variable holding the guest password (a credential)
+      watcher_dead_min: 30
+      watcher_cap_min: 135
