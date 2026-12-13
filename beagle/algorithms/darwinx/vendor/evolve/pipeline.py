@@ -633,7 +633,11 @@ def _resolve_evolve_hooks(config_path: Any):
     except Exception as exc:  # noqa: BLE001 — unknown benchmark -> no-op hooks + reason
         return EvolveHooks(), f"benchmark {name!r} cannot be resolved: {exc}"
     try:
-        hooks = benchmark.evolve_hooks()
+        # The campaign's benchmark block (options included) goes to a benchmark whose
+        # evolve_hooks takes it; one written against the no-argument form still resolves.
+        import inspect
+        takes_block = bool(inspect.signature(benchmark.evolve_hooks).parameters)
+        hooks = benchmark.evolve_hooks(dict(bench)) if takes_block else benchmark.evolve_hooks()
     except Exception as exc:  # noqa: BLE001 — a plugin that raises -> no-op hooks + reason
         return EvolveHooks(), f"benchmark {name!r} evolve_hooks() raised: {exc!r}"
     if not isinstance(hooks, EvolveHooks):
@@ -2682,6 +2686,8 @@ class SelfEvolvePipeline:
             self._write_root_works_md(self.parent_node, pending=False)
         if self.cfg.infra_abort_rate is not None:
             self._abort_if_infra_rate(result_for_pool)
+        if self._hook_on("after_eval"):
+            self._after_eval("adjudicated")
         self._populate_passing_pool(result=result_for_pool)
 
     def _baseline_from_result(self, jobs) -> eval_runner.EvalResult:
@@ -5268,6 +5274,8 @@ class SelfEvolvePipeline:
                 )
                 if self.cfg.lineage_history:
                     self._stamp_campaign_record()
+                if self._hook_on("after_eval"):
+                    self._after_eval("adjudicated")
                 return outcome
 
         # ─── Mini-eval (Layer 3 canary) ────────────────────────────
@@ -5282,6 +5290,8 @@ class SelfEvolvePipeline:
             with self._heartbeat_during_eval(f"iteration {i} mini-eval"):
                 mini = self._run_mini_eval_screened(mini_tasks, iteration=i)
             outcome.mini_eval_job_dir = self._archive_mini_eval_result(mini.job_dir, i)
+            if self._hook_on("after_eval"):
+                self._after_eval("mini_eval", outcome.mini_eval_job_dir, canary_tasks=list(canary))
             outcome.mini_eval_score = mini.score
             outcome.mini_eval_n_trials = mini.n_trials
             outcome.mini_eval_n_errors = mini.n_errors
@@ -7429,6 +7439,30 @@ class SelfEvolvePipeline:
     # ─── Proposer evidence through the benchmark hooks (R10/R17/R24/R26/R36a/R39/R40/R45/R47/
     # R49-3/R54/R67/R68). Default hooks are no-ops and every trace block is off by default, so
     # with both the prompts, Layer 2 and the iteration are MAIN's.
+
+    def _after_eval(self, stage: str, job_dir=None, **ctx: Any) -> None:
+        """``hooks.after_eval`` (only when the benchmark overrides it): on ``job_dir``, or, with
+        none given, on every job this pipeline has adjudicated (the parent's eval job and each
+        iteration's mini-eval job, the set osworld-v2's ``_drop_intermediate_pngs`` walked).
+        A hook that raises is logged; the run goes on."""
+        if not self._hook_on("after_eval"):
+            return
+        if job_dir is not None:
+            jobs = [Path(job_dir)]
+        else:
+            jobs = []
+            parent = self.__dict__.get("parent_node")
+            if parent is not None and getattr(parent, "job_log_path", None):
+                jobs.append(Path(parent.job_log_path))
+            for outcome in self.__dict__.get("iterations") or []:
+                job = getattr(outcome, "mini_eval_job_dir", None)
+                if job:
+                    jobs.append(Path(job))
+        for job in dict.fromkeys(jobs):
+            try:
+                self.hooks.after_eval(job, stage=stage, **ctx)
+            except Exception as exc:  # noqa: BLE001 — housekeeping never stops the run
+                self.log.warning("after_eval(%s, %s) failed: %s", stage, job, exc)
 
     def _hook_on(self, name: str) -> bool:
         """Whether the benchmark's hooks override ``name`` (a default hook is a no-op)."""
@@ -9611,6 +9645,8 @@ class SelfEvolvePipeline:
     def _mark_done(self, status: str) -> None:
         if self.cfg.lineage_history:
             self._stamp_campaign_record()
+        if self._hook_on("after_eval"):
+            self._after_eval("adjudicated")
         tree.update_pipeline(
             self.conn, self.pipeline_id,
             status=status, finished_at=tree.utcnow_iso(),

@@ -485,6 +485,17 @@ class EvolveHooks:
         the model, the agent and every scalar benchmark option."""
         return {}
 
+    def after_eval(self, job_dir: str | Path, **ctx: Any) -> None:
+        """Called by DarwinX after an eval job it owns (OSWorld-V2 plugin: drop intermediate
+        step screenshots, log the skills canary tasks injected). Return value ignored; a hook
+        that raises is logged and never stops the run.
+
+        ``ctx["stage"]``: ``"mini_eval"`` right after an iteration's mini-eval (also
+        ``canary_tasks``), or ``"adjudicated"`` once the job's verdict can no longer read it
+        (after the baseline; for the parent's job and every iteration's mini-eval job when an
+        iteration is rejected at Layer 2 and when the pipeline is marked done)."""
+        return None
+
 
 class Benchmark(ABC):
     """The per-benchmark integration object registered in the benchmark factory.
@@ -546,8 +557,12 @@ class Benchmark(ABC):
         this ``None``. Same contract as :meth:`additional_info_pre` — data only, never framing."""
         return None
 
-    def evolve_hooks(self) -> EvolveHooks:
-        """The seams DarwinX may call for this benchmark. Default: :class:`EvolveHooks` (all no-op)."""
+    def evolve_hooks(self, block: dict | None = None) -> EvolveHooks:
+        """The seams DarwinX may call for this benchmark. Default: :class:`EvolveHooks` (all no-op).
+
+        ``block``: the campaign's ``benchmark`` block as DarwinX wrote it (``name``, ``options``,
+        ``repo_url``, ``agent_ref``, ...), so the hooks can read the benchmark options; None
+        outside a DarwinX campaign."""
         return EvolveHooks()
 
     def load_tasks(self, spec: BenchmarkSpec) -> Iterator[tuple[Task, TaskContext]]:

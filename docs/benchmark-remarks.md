@@ -88,6 +88,15 @@ Two behaviours to expect instead of exclusions:
 
 ---
 
+## `osworld-v2`
+
+**Not an exclusion list.** The benchmark is registered (`beagle/benchmarks/osworld_v2`, run
+through the OSWorld-V2 tree's own runner on your own guest image) and the templates under
+`examples/osworld_v2` name task ids as placeholders. Nothing on this page has been measured as a
+task to skip. Treat any exclusion list you build for it as your own, not ours.
+
+---
+
 ## `webarena-infinity`
 
 **Not currently exercised — no measured advice.** It is registered (so `data[].benchmark:

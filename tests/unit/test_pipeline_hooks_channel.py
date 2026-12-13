@@ -98,3 +98,24 @@ def test_hooks_property_defaults_without_init() -> None:
     assert type(p.hooks) is EvolveHooks
     p._hooks = s.FakeHooks()
     assert isinstance(p.hooks, s.FakeHooks)
+
+
+def test_the_benchmark_block_reaches_an_evolve_hooks_that_takes_it(tmp_path, monkeypatch) -> None:
+    seen = []
+
+    class Marked(EvolveHooks):
+        pass
+
+    name = registry.available()[0]
+    cls = registry.BENCHMARKS.get(name)
+    monkeypatch.setattr(cls, "evolve_hooks", lambda self, block=None: seen.append(block) or Marked())
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(f"benchmark:\n  name: {name}\n  options:\n    tree: /fx/tree\n  agent_ref: abc\n")
+    hooks, reason = pipeline._resolve_evolve_hooks(cfg)
+    assert isinstance(hooks, Marked) and reason is None
+    assert seen == [{"name": name, "options": {"tree": "/fx/tree"}, "agent_ref": "abc"}]
+
+
+def test_the_default_evolve_hooks_accepts_a_block() -> None:
+    from beagle.benchmarks.base import Benchmark
+    assert type(Benchmark.evolve_hooks(object(), {"name": "x"})) is EvolveHooks
