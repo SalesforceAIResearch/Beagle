@@ -79,7 +79,8 @@ def _sum_tokens(rows: list[dict[str, Any]]) -> dict[str, int]:
 
 
 def benchmark_summary(
-    rows: list[dict[str, Any]], *, score: float, job_dir: str | None, wall_time_sec: float | None
+    rows: list[dict[str, Any]], *, score: float, job_dir: str | None, wall_time_sec: float | None,
+    num_unmeasured: int | None = None,
 ) -> dict[str, Any]:
     """Per-benchmark derived aggregate — score + counts + token sums, pointing at the
     benchmark's native artifact subtree (``job_dir``, relative to the run dir) where the
@@ -93,6 +94,8 @@ def benchmark_summary(
         "num_errored": sum(1 for r in rows if r.get("error") is not None),
         "tokens": _sum_tokens(rows),
         "wall_time_sec": wall_time_sec,
+        # Only when the benchmark's grader reports it (GradeReport.num_unmeasured).
+        **({"num_unmeasured": int(num_unmeasured)} if num_unmeasured is not None else {}),
     }
 
 

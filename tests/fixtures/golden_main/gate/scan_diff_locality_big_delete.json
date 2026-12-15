@@ -1,0 +1,13 @@
+{
+ "expected": {
+  "violations": [
+   "Violation(kind='excessive_modification', pattern='12 existing lines removed (budget 5) \u2014 rewriting shared logic regresses the stable base; ADD isolated, conditionally-guarded paths instead', file='src/core.py', line='total removals=12')"
+  ]
+ },
+ "id": "scan_diff_locality_big_delete",
+ "inputs": {
+  "diff_text": "diff --git a/src/core.py b/src/core.py\n--- a/src/core.py\n+++ b/src/core.py\n-line 0\n-line 1\n-line 2\n-line 3\n-line 4\n-line 5\n-line 6\n-line 7\n-line 8\n-line 9\n-line 10\n-line 11\n+x = 1\n",
+  "max_deletions": 5
+ },
+ "seam": "scan_diff_locality"
+}

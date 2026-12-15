@@ -1,0 +1,15 @@
+{
+ "expected": {
+  "violations": [
+   "Violation(kind='task_name', pattern='build-cython-ext', file='src/agent.py', line='# seen in build-cython-ext__aB3dE trial')"
+  ]
+ },
+ "id": "scan_diff_trial_suffix",
+ "inputs": {
+  "claimed_tasks": [
+   "build-cython-ext"
+  ],
+  "diff_text": "diff --git a/src/agent.py b/src/agent.py\n+++ b/src/agent.py\n+# seen in build-cython-ext__aB3dE trial\n"
+ },
+ "seam": "scan_diff"
+}

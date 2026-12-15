@@ -562,6 +562,8 @@ def _evolve_steps(
     """
     steps = _total_steps(cfg)
     every = _merge_every(cfg)
+    if getattr(cfg, "step_error_tolerance", None):
+        return _evolve_steps_tolerant(pipeline_cls, cfg, tree, log=log, already_done=already_done)
     rc = 0
     for step in range(already_done + 1, steps + 1):
         if steps > 1:
@@ -570,6 +572,93 @@ def _evolve_steps(
         if every and step % every == 0 and step < steps:
             _try_merge(cfg, tree, log=log)
     return rc
+
+
+def _evolve_steps_tolerant(
+    pipeline_cls: type, cfg: Any, tree: Any, *, log=print, already_done: int = 0,
+) -> int:
+    """``_evolve_steps`` under R32 (``step_error_tolerance`` N > 0): a step that raises
+    (constructor included) is a failed step (rc 1), not the end of the campaign, until N raise
+    in a row. KeyboardInterrupt / SystemExit (the SIGTERM path) still stop it."""
+    steps = _total_steps(cfg)
+    every = _merge_every(cfg)
+    tolerance = int(getattr(cfg, "step_error_tolerance", 0) or 0)
+    rc = 0
+    raised_in_a_row = 0
+    for step in range(already_done + 1, steps + 1):
+        if steps > 1:
+            log(f"[darwinx] === evolve step {step}/{steps} ===")
+        try:
+            rc = pipeline_cls(cfg).run()
+            raised_in_a_row = 0
+        except Exception as exc:  # noqa: BLE001 — one bad step must not end the campaign
+            rc = 1
+            raised_in_a_row += 1
+            log(f"[darwinx] step {step}/{steps} raised {exc!r}; continuing")
+            if raised_in_a_row >= tolerance:
+                log(f"[darwinx] {raised_in_a_row} consecutive steps raised; stopping the "
+                    f"campaign at step {step}/{steps}")
+                return rc
+        if every and step % every == 0 and step < steps:
+            _try_merge(cfg, tree, log=log)
+    return rc
+
+
+def check_baseline_from(cfg: Any, run_config: Any, source: Any, *, log=print, hooks=None) -> None:
+    """R30: refuse the launch, before anything starts, when ``baseline_from`` cannot stand in
+    for the root's baseline (commit, protocol, panel, k, infra). A no-op when it is unset.
+    ``hooks``: the benchmark's EvolveHooks (default: resolved from ``cfg.config_path`` as the
+    pipeline resolves them)."""
+    job = getattr(cfg, "baseline_from", None)
+    if not job:
+        return
+    from beagle.algorithms.darwinx import baseline_from as bf
+
+    prepare_import_path()
+    from evolve import lineage_files
+
+    if hooks is None:
+        from evolve.pipeline import _resolve_evolve_hooks
+        hooks, reason = _resolve_evolve_hooks(getattr(cfg, "config_path", None) or "")
+        if reason:
+            log(f"[darwinx] baseline_from: benchmark hooks unresolved ({reason}); generic readers")
+    dumped = run_config.model_dump(mode="json") if hasattr(run_config, "model_dump") else run_config
+    lines = bf.check(
+        job, root_sha=str(getattr(source, "ref", "") or ""),
+        repo=str(getattr(source, "repo", "") or "") or None,          # R56: bookkeeping parent
+        tasks=[str(t) for t in (getattr(cfg, "subset_tasks", None) or [])],
+        k=max(1, int(getattr(cfg, "mini_eval_k_samples", 1) or 1)),
+        protocol=bf.protocol_line(dumped, hooks), hooks=hooks,
+        bookkeeping=lineage_files.LineageFiles(lineage_files.skill_root()).is_bookkeeping,
+    )
+    for line in lines:
+        log(f"[darwinx] {line}")
+
+
+def check_lane_templates(cfg: Any) -> None:
+    """Refuse the launch, before anything starts, when a lane that can be drawn has no template
+    in ``prompt_dir``: ``env_implement.md`` when ``env_rate`` > 0 (env nodes), ``code_implement.md``
+    when ``skill_rate`` <= 0 with no env lane (every node is a code node; the pipeline's
+    ``_is_code_node``). Core ships neither template. A no-op with both rates unset."""
+    def rate(name: str) -> float | None:
+        val = getattr(cfg, name, None)
+        return None if val is None else min(1.0, max(0.0, float(val)))
+
+    skill, env = rate("skill_rate"), rate("env_rate")
+    needed = []
+    if env is not None and env > 0.0:
+        needed.append(("env", "env_implement.md"))
+    if skill is not None and skill <= 0.0 and not (env or 0.0) > 0.0:
+        needed.append(("code", "code_implement.md"))
+    if not needed:
+        return
+    prompt_dir = getattr(cfg, "prompt_dir", None)
+    base = Path(prompt_dir).expanduser() if prompt_dir else None
+    missing = [(lane, name) for lane, name in needed if base is None or not (base / name).is_file()]
+    if missing:
+        raise ValueError("lane template missing from prompt_dir "
+                         f"({prompt_dir or 'unset'}): "
+                         + "; ".join(f"{name} for the {lane} lane" for lane, name in missing))
 
 
 # --- read the winner back ----------------------------------------------------
@@ -614,6 +703,6 @@ __all__ = [
     "prepare_import_path", "ensure_canonical_clone", "prepare_worktree_env", "prepare_runtime_env",
     "prepare_task_subset_env",
     "prepare_git_auth", "align_git_origin", "emit_campaign_config", "build_pipeline_config",
-    "run_campaign", "read_best",
+    "run_campaign", "read_best", "check_baseline_from", "check_lane_templates",
     "agentconfig_dict", "EVOLVER_SPEC_KEY",
 ]

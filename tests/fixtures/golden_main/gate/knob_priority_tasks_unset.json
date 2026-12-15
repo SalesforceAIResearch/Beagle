@@ -1,0 +1,40 @@
+{
+ "expected": {
+  "claimed": [
+   "zeta-6",
+   "alpha-1",
+   "gamma-3"
+  ],
+  "pick_and_claim_calls": [
+   {
+    "k": 3,
+    "pipeline_id": "fx-pid",
+    "subset_filter": null
+   }
+  ]
+ },
+ "id": "knob_priority_tasks_unset",
+ "inputs": {
+  "n_failure_tasks": 3,
+  "nodes": [
+   {
+    "failed": [
+     "alpha-1",
+     "beta-2",
+     "gamma-3",
+     "delta-4",
+     "eps-5",
+     "zeta-6"
+    ],
+    "id": "root",
+    "score": 0.5,
+    "solved": [
+     "s-1",
+     "s-2"
+    ]
+   }
+  ],
+  "pipeline_id": "fx-pid"
+ },
+ "seam": "acquire_claims"
+}

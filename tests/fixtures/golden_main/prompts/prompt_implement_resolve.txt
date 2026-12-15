@@ -1,0 +1,17 @@
+# Implement the regression resolver plan
+
+Implement the plan at `/fx/prompts/iter_1_plan.md` in `/fx/wt/monet_code/`.
+
+Context: pipeline `fx-pid`, iteration `1 / 3`,
+target node `fx-parent`, branch `fx-branch`, parent commit
+`bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb`. Regressions to fix: `r-a, r-b`.
+Preserve target improvements `` and
+parent-solved tasks `r-c, r-d, r-e`.
+
+Only edit `/fx/wt/monet_code/`. Do not edit the eval harness, scripts,
+configs, Harbor wrappers, benchmark timeouts, verifier behavior, or task files.
+Keep the change general: no task-name literals, trial ids, `/app/<task>` gates,
+expected-output strings, or copied verifier text.
+
+Do not commit or push. Run focused offline checks only; the review step handles
+commit and broader validation.

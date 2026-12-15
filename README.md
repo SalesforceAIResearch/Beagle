@@ -538,6 +538,7 @@ best node when the pipeline finishes.
 | [docs/darwinx-configuration.md](docs/darwinx-configuration.md) | DarwinX concepts, typed knobs, measurement guidance, and campaign progression |
 | [docs/advanced.md](docs/advanced.md) | module map, onboarding your own agent adapter, the Python API |
 | [docs/onboarding-an-agent.md](docs/onboarding-an-agent.md) | end-to-end runbook for adding a new agent harness: contracts, wiring, checklist, traps |
+| [docs/osworld-v2-integration.md](docs/osworld-v2-integration.md) | the OSWorld-V2 integration: what it adds, how the default path is proven unchanged, what a default run can see |
 | [docs/benchmark-remarks.md](docs/benchmark-remarks.md) | per-benchmark tasks we suggest excluding, with the measured evidence |
 | [docs/opencode-prune.md](docs/opencode-prune.md) | what `--prune opencode` drops from a clone, and why it's patch-safe |
 

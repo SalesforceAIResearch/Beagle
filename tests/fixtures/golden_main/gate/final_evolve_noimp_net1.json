@@ -1,0 +1,16 @@
+{
+ "expected": {
+  "accepts": false,
+  "net_gain": 1
+ },
+ "id": "final_evolve_noimp_net1",
+ "inputs": {
+  "improved_tasks": [
+   "x"
+  ],
+  "pipeline_kind": "evolve",
+  "regressed_tasks": [],
+  "score_improved": false
+ },
+ "seam": "resolver_final"
+}

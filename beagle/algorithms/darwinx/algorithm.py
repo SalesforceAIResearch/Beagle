@@ -140,6 +140,10 @@ class DarwinX(EvolveAlgorithm):
         )
         # The two-phase supervisor sequence: score the root baseline (bootstrap precursor), then
         # evolve — a single run can't pick its own unscored root.
+        if cfg.baseline_from:
+            _launch.check_baseline_from(cfg, config, evolvee.source())   # R30
+        if cfg.skill_rate is not None or cfg.env_rate is not None:
+            _launch.check_lane_templates(cfg)                            # lanes
         _launch.run_campaign(SelfEvolvePipeline, cfg, tree)
         best = _launch.read_best(tree, pool, cfg, evolvee_source=evolvee.source())
         if best is not None and val is not None:

@@ -1,0 +1,38 @@
+{
+ "expected": {
+  "len": 1149,
+  "sha256": "f1bb1dfbd23d43613c640a2e26b0af999da22ffcb4e2bbcd54a2db6776abc5c1"
+ },
+ "id": "prompt_analyze_resolve",
+ "inputs": {
+  "builder": "analyze",
+  "claimed_tasks": [
+   "r-a",
+   "r-b"
+  ],
+  "input_logs": "/fx/job-missing",
+  "iteration": 1,
+  "max_loop_iters": 3,
+  "parent": {
+   "commit_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "failed_tasks": [
+    "r-a",
+    "r-b"
+   ],
+   "id": "fx-parent",
+   "regressed_tasks": [
+    "r-a",
+    "r-b"
+   ],
+   "score": 0.6,
+   "solved_tasks": [
+    "r-c",
+    "r-d",
+    "r-e"
+   ]
+  },
+  "pipeline_kind": "regression_resolve",
+  "plan_text": "## Plan\n\n1. fx step\n"
+ },
+ "seam": "prompt"
+}

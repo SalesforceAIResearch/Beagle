@@ -240,6 +240,7 @@ def run(
     cursor_bin: str | None = None,
     max_attempts: int = 4,
     backoff_base_s: float = 8.0,
+    command_prefix: list[str] | None = None,
 ) -> CursorResult:
     """Resilient wrapper around ``_run_once``.
 
@@ -265,10 +266,12 @@ def run(
         res = _run_once(
             prompt, workspace=workspace, log_path=log_path, model=model,
             plan_mode=plan_mode, timeout_s=timeout_s, extra_args=extra_args,
-            cursor_bin=cursor_bin,
+            cursor_bin=cursor_bin, **({"command_prefix": command_prefix} if command_prefix else {}),
         )
         # Success, timeout (124), or binary-missing (127) → don't retry.
         if res.exit_code in (0, 124, 127):
+            return res
+        if command_prefix and res.exit_code in (91, 93):     # sandbox setup / not effective
             return res
         if attempt >= max_attempts or not _looks_retryable(res):
             return res
@@ -294,6 +297,7 @@ def _run_once(
     timeout_s: int = DEFAULT_TIMEOUT_S,
     extra_args: list[str] | None = None,
     cursor_bin: str | None = None,
+    command_prefix: list[str] | None = None,
 ) -> CursorResult:
     """Invoke cursor-agent in non-interactive print mode and stream output to log_path.
 
@@ -335,6 +339,8 @@ def _run_once(
         cmd += ["--mode", "plan"]
     if extra_args:
         cmd += extra_args
+    if command_prefix:                    # proposer_sandbox: the mount-namespace wrapper
+        cmd = list(command_prefix) + cmd
     # Defensive last-line guard: a command-line argument CANNOT contain a NUL
     # byte — subprocess rejects it at fork/exec with `ValueError: embedded null
     # byte`, which crashes the whole pipeline (this is exactly what killed

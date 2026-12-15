@@ -25,6 +25,7 @@ import subprocess
 import sys
 import threading
 import time
+import dataclasses
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -63,8 +64,11 @@ from . import (
 # docs/self_evolve/PHASE1_NOTES.md for the mapping.
 from . import codingbench_eval as eval_runner
 
-def _prompt_path(name: str) -> Path:
+def _prompt_path(name: str, overlay: str | None = None) -> Path:
     """Prompt template lookup with optional overlay directories.
+
+    ``overlay`` is the run's ``prompt_dir`` field (R67). A template it holds wins; any other
+    falls through to the lookup below, which is unchanged when ``overlay`` is None.
 
     DARWINX_GATE_PROMPT_DIR may hold variants for a non-monet agent; only the files
     that actually differ need to exist there, everything else falls through to
@@ -78,6 +82,10 @@ def _prompt_path(name: str) -> Path:
     layering, a TB2.1 mini prompt set would have to duplicate every mini file to
     correct two of them, and the copies would drift.
     """
+    if overlay:
+        candidate = Path(overlay).expanduser() / name
+        if candidate.is_file():
+            return candidate
     override = os.environ.get("DARWINX_GATE_PROMPT_DIR", "").strip()
     for part in override.split(os.pathsep):
         part = part.strip()
@@ -173,6 +181,17 @@ def _progress_signal_on() -> bool:
     return os.environ.get("DARWINX_GATE_PROGRESS_SIGNAL", "0").strip().lower() in {
         "1", "true", "yes", "on",
     }
+
+
+def _diff_paths(diff_text: str) -> list[str]:
+    """Every path a unified diff names (``+++ b/`` and ``--- a/`` lines)."""
+    paths: list[str] = []
+    for raw in diff_text.splitlines():
+        if raw.startswith(("+++ b/", "--- a/")):
+            path = raw[6:]
+            if path and path != "/dev/null":
+                paths.append(path)
+    return paths
 
 
 def _additive_scope_on() -> bool:
@@ -534,6 +553,15 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _pass_rate_is_one_or_two_thirds(rate: float) -> bool:
+    """True when a k-sample pass rate is exactly 1/3 or 2/3."""
+    try:
+        r = float(rate)
+    except (TypeError, ValueError):
+        return False
+    return abs(r - (1.0 / 3.0)) < 1e-6 or abs(r - (2.0 / 3.0)) < 1e-6
+
+
 def _fractional_gate_on() -> bool:
     """Score the gate on FRACTIONAL avg@k pass-rates instead of a binary
     majority vote (DARWINX_GATE_FRACTIONAL_GATE=1). The binary ``rate>=0.5 -> 1.0``
@@ -572,6 +600,137 @@ def _confirm_before_parent() -> bool:
 def _confirm_k_samples() -> int:
     """k for the confirm-before-parent / deferred-node avg@k eval. Default 3."""
     return max(1, _env_int("DARWINX_GATE_CONFIRM_K_SAMPLES", 3))
+
+
+# ── gate_basis: task_mean helpers (R29, R18, R33) ─────────────────────────────
+# Read only on the task_mean path; the legacy gate never calls them.
+
+def _resolve_evolve_hooks(config_path: Any):
+    """The benchmark's EvolveHooks, from the campaign YAML's ``benchmark.name``, as
+    ``(hooks, reason)``.
+
+    ``_launch._benchmark_block`` writes that key and ``codingbench_eval`` reads the same
+    one. When the benchmark cannot be resolved (no file, no key, unknown benchmark, a plugin
+    that raises) the hooks are the default ``EvolveHooks()``, whose every method is a no-op,
+    and ``reason`` says why; the caller warns (or, under ``gate_basis: task_mean``, which
+    needs ``sample_scores``, raises). A benchmark that resolves to the default hooks is
+    resolved: ``reason`` is None.
+    """
+    from beagle.benchmarks.base import EvolveHooks
+    try:
+        import yaml
+        raw = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
+    except Exception as exc:  # noqa: BLE001 — unreadable config -> no-op hooks + reason
+        return EvolveHooks(), f"cannot read campaign config {config_path}: {exc}"
+    bench = raw.get("benchmark") if isinstance(raw, dict) else None
+    name = bench.get("name") if isinstance(bench, dict) else None
+    if not (isinstance(name, str) and name.strip()):
+        return EvolveHooks(), f"campaign config {config_path} has no benchmark.name"
+    name = name.strip()
+    try:
+        from beagle.benchmarks import get as _get_benchmark
+        benchmark = _get_benchmark(name)
+    except Exception as exc:  # noqa: BLE001 — unknown benchmark -> no-op hooks + reason
+        return EvolveHooks(), f"benchmark {name!r} cannot be resolved: {exc}"
+    try:
+        # The campaign's benchmark block (options included) goes to a benchmark whose
+        # evolve_hooks takes it; one written against the no-argument form still resolves.
+        import inspect
+        takes_block = bool(inspect.signature(benchmark.evolve_hooks).parameters)
+        hooks = benchmark.evolve_hooks(dict(bench)) if takes_block else benchmark.evolve_hooks()
+    except Exception as exc:  # noqa: BLE001 — a plugin that raises -> no-op hooks + reason
+        return EvolveHooks(), f"benchmark {name!r} evolve_hooks() raised: {exc!r}"
+    if not isinstance(hooks, EvolveHooks):
+        return EvolveHooks(), (f"benchmark {name!r} evolve_hooks() returned "
+                               f"{type(hooks).__name__}, not EvolveHooks")
+    return hooks, None
+
+
+def _fullset_eval_configured() -> bool:
+    """R33: does this campaign run a per-node full-set eval? Only when the benchmark names a
+    full-set scoring list (``benchmark.options.fullset_tasks`` -> DARWINX_EVAL_FULLSET_TASKS,
+    set by the launcher). Without one the claimed keep rule is the claimed_verdict rule."""
+    return bool(os.environ.get("DARWINX_EVAL_FULLSET_TASKS", "").strip())
+
+
+def _mean_node_score(result, sample_scores) -> tuple[float | None, dict[str, float]]:
+    """R29 node score of an eval: mean over its panel of the per-task mean score.
+
+    Per-task mean score = mean of the job's sample scores (``sample_scores(job_dir)``, the
+    benchmark's ``EvolveHooks.sample_scores``). A panel task without scores keeps its rate
+    (its mean under a binary grader). (None, {}) when the job has no sample scores at all
+    (the eval keeps its own score).
+    """
+    try:
+        from .gate_units import node_score, units_from_scores
+        job = getattr(result, "job_dir", None)
+        _rates, job_means = units_from_scores(sample_scores(job) if job else {})
+    except Exception:  # noqa: BLE001 — scoring must not break an eval row
+        return None, {}
+    panel = list(getattr(result, "task_names", None) or [])
+    if not job_means or not panel:
+        return None, {}
+    rewards = dict(getattr(result, "task_rewards", None) or {})
+    means = {t: float(job_means[t]) if t in job_means else float(rewards.get(t, 0.0))
+             for t in panel}
+    return node_score(means), means
+
+
+def _task_pass_counts(raw: Any) -> dict[str, tuple[int, int]]:
+    """task -> (passes, n_samples) from an eval's rows, else {}.
+
+    Rows with ``passes``/``n_samples`` give them directly. Rows without, one per trial (a
+    task id repeated once per sample), are counted: a sample passes at reward > 0.99. One
+    row per task without counts says nothing.
+    """
+    out: dict[str, tuple[int, int]] = {}
+    rows = (raw or {}).get("per_task_results") if isinstance(raw, dict) else None
+    trials: dict[str, list[float]] = {}
+    for row in rows or []:
+        if not isinstance(row, dict) or row.get("task_id") is None:
+            continue
+        task = str(row["task_id"])
+        passes, n = row.get("passes"), row.get("n_samples")
+        if isinstance(passes, int) and isinstance(n, int) and n > 0:
+            out[task] = (passes, n)
+        else:
+            try:
+                trials.setdefault(task, []).append(float(row.get("reward") or 0.0))
+            except (TypeError, ValueError):
+                trials.setdefault(task, []).append(0.0)
+    for task, rewards in trials.items():
+        if task not in out and len(rewards) > 1:
+            out[task] = (sum(1 for r in rewards if r > 0.99), len(rewards))
+    return out
+
+
+def _eval_k(counts: dict[str, tuple[int, int]], meta: Any, label: str) -> int | None:
+    """Samples per task of one eval: its counts, then a stored ``k``/``_avg_at_k``, then
+    an ``@avg<k>`` / ``@k<k>`` label. None when the eval does not say."""
+    ns = {n for _p, n in counts.values()}
+    if len(ns) == 1:
+        return ns.pop()
+    if ns:
+        return max(ns)
+    if isinstance(meta, dict):
+        for key in ("k", "_avg_at_k"):
+            value = meta.get(key)
+            if isinstance(value, int) and value > 0:
+                return value
+    match = re.search(r"@(?:avg|k)(\d+)\b", str(label or ""))
+    return int(match.group(1)) if match else None
+
+
+def _eval_metadata(node_eval: Any) -> dict:
+    raw = getattr(node_eval, "metadata_json", None)
+    if isinstance(raw, str) and raw:
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+        return value if isinstance(value, dict) else {}
+    value = getattr(node_eval, "metadata", None)
+    return value if isinstance(value, dict) else {}
 
 
 def _collective_knowledge_on() -> bool:
@@ -884,6 +1043,50 @@ class PipelineConfig:
     # from the target node's regressed_tasks list.
     pipeline_kind: str = "evolve"
 
+    # ── OSWorld-V2 integration fields (docs/darwinx-configuration.md) ─────────────────────────
+    # Declared here so the launcher can pass them as hparams; every default reproduces the
+    # behaviour this pipeline had before they existed; each is read only when set away from it.
+    # Gate and keep rules.
+    gate_basis: str = "legacy"                    # "legacy" | "task_mean"
+    final_keep_rule: str = "score"                # "score" | "claimed"
+    gate_tolerance: str = "fixed"                 # "fixed" | "parent_sd"
+    canary_escalate_k: int | None = None
+    escalate_claimed: bool = False
+    rerun_allzero_parent_min: float | None = None
+    claim_active_failing_only: bool = False
+    task_id_match: str = "substring"             # "substring" | "token"
+    step_error_tolerance: int = 0
+    infra_abort_rate: float | None = None         # None = no baseline infra abort
+    # Canaries and held-out tasks.
+    guard_canary_tasks: list[str] = field(default_factory=list)
+    lineage_heldout_tasks: list[str] | None = None
+    lineage_heldout_source: str = "config"
+    lineage_heldout_pending: list[str] | None = None
+    lineage_heldout_append: list[str] | None = None
+    lineage_root_commit: str | None = None
+    lineage_results_root: str | None = None       # None = scan this run's reports_root only
+    baseline_from: Any = None                     # str | list[str] | None
+    # Proposer evidence and lineage memory.
+    lineage_history: bool = False
+    near_miss_repair: bool = False
+    self_contrast_traces: bool = False
+    failing_claimed_traces: bool = False
+    teacher_corpus: str | None = None
+    teacher_sources: str = "self"                 # "self" | "all"
+    teacher_exclude: list[str] | None = None
+    prompt_dir: str | None = None
+    # Proposer sandbox.
+    proposer_sandbox: bool = False
+    sandbox_hide_paths: list[str] = field(default_factory=list)
+    sandbox_strip_globs: list[str] = field(default_factory=list)
+    # Lane selection (skill / code / env nodes).
+    skill_rate: float | None = None
+    env_rate: float | None = None
+    env_target: str | None = None
+    env_target_doc: str | None = None
+    code_theme: str | None = None
+    code_trace: str | None = None
+
     @property
     def analyze_timeout_s(self) -> int:
         return _stage_timeout("ANALYZE", self.cursor_analyze_timeout_s or self.cursor_timeout_s)
@@ -955,6 +1158,14 @@ class IterationOutcome:
     mini_eval_n_errors: int | None = None
     failed_canary_tasks: list[str] = field(default_factory=list)
     mini_eval_net_gain: int | None = None
+    # gate_basis: task_mean only (left empty on the legacy gate). The mean of each task's
+    # sample scores, which that gate compares (R29), and the sample scores behind it.
+    partial_means_per_task: dict[str, float] = field(default_factory=dict)
+    scores_per_task: dict[str, list[float]] = field(default_factory=dict)
+    # Why an escalation was skipped (R51/R63), and the raw (child, parent) samples of an
+    # escalated task before pooling (R63); both printed in the gate record.
+    escalation_notes: dict[str, str] = field(default_factory=dict)
+    escalation_raw: dict[str, tuple[list[float], list[float]]] = field(default_factory=dict)
 
     def both_targets_pass(self, targets: list[str]) -> bool:
         return all(self.rewards_per_task.get(t, 0.0) >= 1.0 for t in targets)
@@ -1005,6 +1216,34 @@ def _looks_like_real_plan(text: str | None) -> bool:
     return not _invalid_plan_reasons(text)
 
 
+def load_stage_reads(log_path: Path, *, claude_code: bool = False) -> tuple[list, str | None]:
+    """``proposer_sandbox``: tool rows from a stage log and every retried attempt's log.
+
+    A retry moves the earlier attempt's log to ``<stem>.attempt<n><suffix>``
+    (``edit_driver.keep_attempt_log``); a denied read in any attempt must still
+    reject the stage. An unreadable log is ``unaudited``. With ``claude_code``
+    (the proposer is the Claude Code editor), a final log with no ``tool_use``
+    event is ``unaudited`` too: the parser does not know that stream.
+    """
+    from beagle.agents.core.edit_driver import attempt_logs
+
+    from .sandbox import files_from_log, has_claude_tool_events
+    path = Path(log_path)
+    rows: list = []
+    try:
+        for item in [*attempt_logs(path), path]:
+            if item.is_file():
+                text = item.read_text(errors="replace")
+                if claude_code and item == path and not has_claude_tool_events(text):
+                    # Fail closed on the final attempt. An earlier attempt that died
+                    # before any tool call is parsed as usual.
+                    return [], "unaudited"
+                rows.extend(files_from_log(text))
+    except OSError:
+        return [], "unaudited"
+    return rows, None
+
+
 def _make_logger(name: str, log_path: Path) -> logging.Logger:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger(name)
@@ -1038,6 +1277,33 @@ class SelfEvolvePipeline:
         # for campaigns that don't name an evolver, so the native proposer is unaffected.
         run_config.apply_driver_knobs(cfg.config_path)
         run_config.activate_evolver_from_config(cfg.config_path)
+        # The benchmark's seams (beagle.benchmarks.base.EvolveHooks), resolved once from the
+        # campaign YAML's benchmark.name. Unresolved -> the no-op defaults and a warning
+        # (below, once the logger exists); under gate_basis: task_mean, which needs
+        # sample_scores, an unresolved benchmark is an error.
+        self._hooks, hooks_unresolved = _resolve_evolve_hooks(cfg.config_path)
+        if hooks_unresolved and cfg.gate_basis == "task_mean":
+            raise ValueError(
+                f"gate_basis: task_mean needs the benchmark's EvolveHooks.sample_scores, "
+                f"but the benchmark is unresolved: {hooks_unresolved}"
+            )
+        if (cfg.env_rate is not None and float(cfg.env_rate) > 0.0
+                and self.hooks.lane_scope("env") is None):
+            raise ValueError(
+                "env_rate > 0 needs the benchmark's EvolveHooks.lane_scope('env') (the env lane's "
+                "scope and repro tree), but the benchmark gives none"
+            )
+        if cfg.proposer_sandbox and (
+                (cfg.env_rate is not None and float(cfg.env_rate) > 0.0)
+                or (cfg.skill_rate is not None and float(cfg.skill_rate) < 1.0)):
+            # The sandbox binds only the skill directory back into the worktree; the code and env
+            # lane trees are stripped copies with no copy-back (as in osworld-v2), so a code or
+            # env node's edits would be dropped without a trace.
+            raise ValueError(
+                "proposer_sandbox supports skill nodes only: a code or env node's edits stay in the "
+                "sandbox's copy of the lane tree and never reach the worktree; set env_rate to 0 "
+                "and skill_rate to 1 (or unset), or turn proposer_sandbox off"
+            )
         # The supervisor pre-claims tasks against a specific pipeline_id, then
         # spawns the worker with `--pipeline-id <id>`. Honor that override so
         # the worker's claim-table reads see the supervisor's pre-claimed rows
@@ -1060,6 +1326,9 @@ class SelfEvolvePipeline:
         self.prompts_dir_path.mkdir(parents=True, exist_ok=True)
 
         self.log = _make_logger(f"selfevolve.{self.pipeline_id}", self.run_log_path)
+        if hooks_unresolved:
+            self.log.warning("benchmark EvolveHooks unresolved, using the no-op defaults: %s",
+                             hooks_unresolved)
 
         # Filled in by phases.
         self.parent_node: tree.Node | None = None
@@ -1091,6 +1360,17 @@ class SelfEvolvePipeline:
         # re-draw between those points would produce an incoherent node (pruning
         # prompt, additive gate), so it must be decided exactly once.
         self._prune_node: bool | None = None
+
+    @property
+    def hooks(self):
+        """The benchmark's EvolveHooks (set in ``__init__``). An object built without
+        ``__init__`` (``object.__new__``, as tests and the golden harness do) gets the no-op
+        defaults."""
+        hooks = self.__dict__.get("_hooks")
+        if hooks is None:
+            from beagle.benchmarks.base import EvolveHooks
+            hooks = EvolveHooks()
+        return hooks
 
     @contextmanager
     def _heartbeat_during_eval(self, label: str):
@@ -1258,6 +1538,322 @@ class SelfEvolvePipeline:
             + [t for t in (self.claimed_tasks or []) if t not in solved]
         ))
 
+    def _claimed_mini_rewards(self) -> dict[str, float]:
+        """Best mini-eval reward per claimed task across this pipeline's iterations."""
+        best: dict[str, float] = {}
+        for (raw,) in self.conn.execute(
+            "SELECT claimed_rewards_json FROM iteration_outcomes WHERE pipeline_id = ?",
+            (self.pipeline_id,),
+        ):
+            for task, reward in (json.loads(raw or "{}") or {}).items():
+                if reward is not None:
+                    best[task] = max(best.get(task, 0.0), float(reward))
+        return best
+
+    def _propagate_claimed_wins(self, final: eval_runner.EvalResult) -> None:
+        """Surface a claimed-task win the final eval did not measure (R9(a)).
+
+        A task the final eval measured keeps its final value: the mini-eval never
+        overrides it (a claimed task at 1/5 in the final panel was recorded solved from a
+        4/5 mini-eval). Only a claimed task missing from the final panel is propagated, at
+        its mini-eval reward, and only when that reward is a win (>= 1.0). Additive and
+        guarded: a failure degrades to no-op.
+        """
+        try:
+            measured = set(final.task_names or []) | set(final.task_rewards or {})
+            claimed = set(self.claimed_tasks or [])
+            wins = {
+                t: r for t, r in self._claimed_mini_rewards().items()
+                if t in claimed and r >= 1.0
+            }
+            skipped = sorted(t for t in wins if t in measured)
+            surfaced = {t: r for t, r in wins.items() if t not in measured}
+            if surfaced:
+                final.solved_tasks = sorted(set(final.solved_tasks) | set(surfaced))
+                final.task_rewards = {**(final.task_rewards or {}), **surfaced}
+                final.unsolved_tasks = [
+                    t for t in (final.unsolved_tasks or []) if t not in surfaced
+                ]
+            if surfaced or skipped:
+                self.log.info(
+                    "claimed-win propagation: surfaced %s skipped (measured in final) %s",
+                    sorted(surfaced), skipped,
+                )
+        except Exception as _e:  # noqa: BLE001 — degrades to no-op
+            self.log.warning("claimed-win propagation skipped: %s", _e)
+
+    # ── gate_basis: task_mean at finalize (R9(b), R18, R29, R33, R37, R42, R66) ────────────
+
+    def _task_mean_eval_score(self, result, metadata: dict[str, Any]) -> float | None:
+        """The score an eval row stores under task_mean: the mean of per-task mean scores
+        (R29/R37), with the pass-rate score, the per-task means and the true per-sample
+        counts (R18) in the metadata. A job without sample scores keeps its own score."""
+        score = result.score
+        mean_score, means = _mean_node_score(result, self.hooks.sample_scores)
+        if mean_score is not None:
+            metadata.setdefault("pass_rate_score", getattr(result, "pass_rate_score", result.score))
+            metadata.setdefault("task_mean_scores", {t: round(v, 6) for t, v in means.items()})
+            score = mean_score
+        counts = _task_pass_counts(getattr(result, "raw", None))
+        if counts:
+            # The true per-sample counts and k, for when this node is a parent (R18).
+            metadata.setdefault("task_passes", {t: [p, n] for t, (p, n) in counts.items()})
+            metadata.setdefault("k", _eval_k(counts, None, ""))
+        return score
+
+    def _claimed_task_deltas(
+        self,
+        *,
+        final: eval_runner.EvalResult,
+        parent_eval: tree.NodeEval | None,
+        parent_solved: list[str],
+    ) -> tuple[list[str], list[str]]:
+        """Improved/regressed for ``_finalize``: claimed tasks by mean score, canary drops.
+
+        Claimed task (R29/R37, means from ``_final_claimed_means``): improved when
+        ``gate_units.claim_rose(child, parent)``; regressed when child < parent - tol. A
+        parent with no score for a claimed task counts as 1.0 if it is in the parent's solved
+        set and 0.0 otherwise. A claimed task the child has no score for is in neither list.
+
+        Any other task (a canary) is never improved. It is regressed when the parent solved
+        it and the child no longer does.
+        """
+        from .gate_units import claim_rose
+        claimed = list(dict.fromkeys(self.claimed_tasks or []))
+        claimed_set = set(claimed)
+        child_means, parent_means = self._final_claimed_means(
+            final=final, parent_eval=parent_eval, parent_solved=parent_solved,
+        )
+        tol = self._final_claim_tolerances(parent_eval, claimed)
+        improved: list[str] = []
+        regressed: list[str] = []
+        for task in claimed:
+            if task not in child_means:
+                continue
+            child, parent = child_means[task], parent_means[task]
+            if claim_rose(child, parent):
+                improved.append(task)
+            elif child < parent - tol[task] - 1e-9:
+                regressed.append(task)
+        _, canary_regressed = tree.task_deltas(
+            parent_solved=[t for t in parent_solved if t not in claimed_set],
+            parent_unsolved=[],
+            child_solved=list(final.solved_tasks),
+            child_unsolved=[
+                t for t in final.failed_task_names if t not in claimed_set
+            ],
+        )
+        regressed += [t for t in canary_regressed if t not in regressed]
+        self.log.info(
+            "claimed-task deltas (mean score child vs parent): improved %s regressed %s "
+            "(canary regressed %s) tol %s",
+            improved, regressed, canary_regressed, {t: round(v, 3) for t, v in tol.items()},
+        )
+        return improved, regressed
+
+    def _final_claimed_means(
+        self,
+        *,
+        final: eval_runner.EvalResult,
+        parent_eval: tree.NodeEval | None,
+        parent_solved: list[str],
+    ) -> tuple[dict[str, float], dict[str, float]]:
+        """(child, parent) mean score of each claimed task the child measured (R29).
+
+        Child: the final job's sample scores. Parent: the sample scores of the stored eval
+        its rates come from (``job_log_path``). A side without scores for a task uses its
+        rate (the mean under a binary grader); a parent with neither counts 1.0 if the task
+        is in its solved set, else 0.0.
+        """
+        from .gate_units import units_from_scores
+        child_rates = dict(final.task_rewards or {})
+        parent_rates = dict(getattr(parent_eval, "task_rewards", None) or {})
+        child_job_means = self._final_child_means(final)
+        _r, parent_job_means = units_from_scores(
+            self._job_scores(getattr(parent_eval, "job_log_path", None)))
+        solved = set(parent_solved or [])
+        child: dict[str, float] = {}
+        parent: dict[str, float] = {}
+        for task in dict.fromkeys(self.claimed_tasks or []):
+            if task in child_job_means:
+                child[task] = float(child_job_means[task])
+            elif task in child_rates:
+                child[task] = float(child_rates[task])
+            else:
+                continue
+            if task in parent_job_means:
+                parent[task] = float(parent_job_means[task])
+            elif task in parent_rates:
+                parent[task] = float(parent_rates[task])
+            else:
+                parent[task] = 1.0 if task in solved else 0.0
+        return child, parent
+
+    def _final_child_means(self, final) -> dict[str, float]:
+        """The final job's per-task mean scores, with R66 re-run samples replacing a suspected
+        infra all-zero task."""
+        from .gate_units import pass_and_partial, units_from_scores
+        _r, means = units_from_scores(self._job_scores(getattr(final, "job_dir", None)))
+        for task, scores in (self.__dict__.get("_final_rerun") or {}).items():
+            means[task] = pass_and_partial(scores)[1]
+        return means
+
+    def _final_suspected_infra(self, final, parent_eval) -> None:
+        """R66 at finalize: re-run suspected-infra all-zero tasks of the final job once; the
+        replacements feed _final_child_means; the lines go to final_suspected_infra.txt."""
+        from .gate_units import pass_and_partial, units_from_scores
+        self._final_rerun = {}
+        self._pooled_parent = {}          # no escalation resamples outlive their iteration
+        try:
+            _r, parent_means = units_from_scores(
+                self._job_scores(getattr(parent_eval, "job_log_path", None)))
+
+            def parent_mean_of(task: str):
+                if task in parent_means:
+                    return parent_means[task]
+                scores = self._parent_ksample_scores(task)[0]
+                return pass_and_partial(scores)[1] if scores else None
+
+            self._final_rerun, lines = self._rerun_suspected_infra(
+                getattr(final, "job_dir", None), list(final.task_names or self.claimed_tasks or []),
+                parent_mean_of=parent_mean_of, iteration=0, suffix="_final_rerun_infra")
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("final suspected-infra check failed: %s", exc)
+            return
+        if lines:
+            try:
+                self._write_stage("final_suspected_infra.txt", "\n".join(lines))
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning("final_suspected_infra.txt not written: %s", exc)
+
+    def _final_claim_tolerances(self, parent_eval, tasks) -> dict[str, float]:
+        """R42: per claimed task "down" tolerance at finalize, from the parent's stored samples
+        (the same job the parent means come from); 0.05 each in fixed mode."""
+        from .gate_units import claim_tolerance
+        mode = self._gate_tolerance()
+        scores = (self._job_scores(getattr(parent_eval, "job_log_path", None))
+                  if mode == "parent_sd" else {})
+        return {t: claim_tolerance(scores.get(t) or [], mode) for t in tasks}
+
+    def _claimed_passes_improved(
+        self,
+        *,
+        final: eval_runner.EvalResult,
+        parent_eval: tree.NodeEval | None,
+        parent_solved: list[str],
+    ) -> bool:
+        """The ``improved`` flag of ``_finalize`` under ``final_keep_rule: claimed``.
+
+        Every canary must hold its floor on mean score (child mean >= parent mean -
+        margin). The claimed rule depends on the campaign (R33):
+        - no per-node full-set eval configured: ``claimed_verdict == "keep"`` (every
+          claimed mean >= parent - tol, one up per ``claim_rose``);
+        - a full-set eval configured: the claimed means' sum up by >= 0.10 (R29).
+        run.log prints ``keep rule: ...``. The pass counts are logged for reporting only.
+
+        Pass count of a task (R18), first source that has it:
+        (a) the final job's samples, ``self.hooks.sample_scores(final.job_dir)``: a pass is a
+            sample > 0.99 and n = the number of samples (the job's true k);
+        (b) the eval's rows (``passes``/``n_samples`` or one row per trial, ``_task_pass_counts``);
+        (c)/(d) round(rate * k), k = the job's samples per task from (a)/(b), else its stored
+            ``k``/``_avg_at_k`` or ``@avg<k>`` label (``_eval_k``); the confirm-k knob only
+            when none of these says.
+        The parent: the counts its stored eval recorded, else ``sample_scores`` on its eval job
+        dir, else round(rate * k) with its own k, else the child's k. A parent with no rate
+        counts k passes if the task is in its solved set, else 0.
+
+        Canaries are the final-panel tasks that are not claimed; one with no parent rate is
+        not a drop.
+        """
+        claimed = list(dict.fromkeys(self.claimed_tasks or []))
+        claimed_set = set(claimed)
+        child_rates = dict(final.task_rewards or {})
+        parent_rates = dict(getattr(parent_eval, "task_rewards", None) or {})
+        parent_solved_set = set(parent_solved)
+        from .gate_units import PASS_ABOVE
+
+        def counts_from_scores(job) -> dict[str, tuple[int, int]]:
+            return {t: (sum(1 for v in vals if v > PASS_ABOVE), len(vals))
+                    for t, vals in self._job_scores(job).items()}
+
+        child_counts = {
+            **_task_pass_counts(getattr(final, "raw", None)),
+            **counts_from_scores(getattr(final, "job_dir", None)),
+        }
+        k = _eval_k(child_counts, getattr(final, "raw", None), getattr(final, "subset", ""))
+        parent_meta = _eval_metadata(parent_eval)
+        parent_counts = {
+            **counts_from_scores(getattr(parent_eval, "job_log_path", None)),
+            **{str(t): (int(v[0]), int(v[1]))
+               for t, v in (parent_meta.get("task_passes") or {}).items()},
+        }
+        parent_k = _eval_k(
+            parent_counts, parent_meta, getattr(parent_eval, "subset_label", "") or "",
+        ) or k
+        k = k or _confirm_k_samples()
+        parent_k = parent_k or k
+
+        def child_passes_of(task: str) -> int:
+            if task in child_counts:
+                return child_counts[task][0]
+            return round(float(child_rates[task]) * k)
+
+        def parent_passes_of(task: str) -> int:
+            if task in parent_counts:
+                return parent_counts[task][0]
+            if task in parent_rates:
+                return round(float(parent_rates[task]) * parent_k)
+            return parent_k if task in parent_solved_set else 0
+
+        from .gate_units import (
+            canary_holds,
+            claimed_sum_improved,
+            claimed_verdict,
+            units_from_scores,
+        )
+        measured = [t for t in claimed if t in child_rates]
+        child_passes = sum(child_passes_of(t) for t in measured)
+        parent_passes = sum(parent_passes_of(t) for t in measured)
+        child_means, parent_means = self._final_claimed_means(
+            final=final, parent_eval=parent_eval, parent_solved=parent_solved,
+        )
+        child_job_means = self._final_child_means(final)
+        _r, parent_job_means = units_from_scores(
+            self._job_scores(getattr(parent_eval, "job_log_path", None)))
+        margin = _regression_margin()
+        below_floor: list[str] = []
+        for task in final.task_names or []:
+            if task in claimed_set or task not in child_rates or task not in parent_rates:
+                continue
+            c = float(child_job_means.get(task, child_rates[task]))
+            p = float(parent_job_means.get(task, parent_rates[task]))
+            if not canary_holds(c, p, margin):
+                below_floor.append(task)
+        if _fullset_eval_configured():
+            rule = "claimed sum +0.10"
+            claimed_ok = bool(child_means) and claimed_sum_improved(child_means, parent_means)
+        else:
+            # R33: no per-node full-set eval, so keep = the claimed_verdict rule (no sum clause).
+            rule = "claimed_verdict (no fullset)"
+            tol = self._final_claim_tolerances(parent_eval, list(child_means))
+            self.log.info("claimed tol %s (%s)", {t: round(v, 3) for t, v in tol.items()},
+                          self._gate_tolerance())
+            claimed_ok = bool(child_means) and \
+                claimed_verdict(child_means, parent_means, tol)[0] == "keep"
+        improved = claimed_ok and not below_floor
+        self.log.info(
+            "claimed passes (child k=%d, parent k=%d): child %d/%d parent %d/%d over %s "
+            "(reporting); claimed means child %s parent %s (sum %.3f vs %.3f); "
+            "canaries below floor on mean (margin %.2f) %s -> improved=%s",
+            k, parent_k, child_passes, k * len(measured), parent_passes, parent_k * len(measured),
+            measured, {t: round(v, 3) for t, v in child_means.items()},
+            {t: round(v, 3) for t, v in parent_means.items()},
+            sum(child_means.values()), sum(parent_means.values()),
+            margin, below_floor, improved,
+        )
+        self.log.info("keep rule: %s", rule)
+        return improved
+
     def _persist_node_eval_result(
         self,
         *,
@@ -1266,6 +1862,7 @@ class SelfEvolvePipeline:
         result: eval_runner.EvalResult,
         parent_eval: tree.NodeEval | None = None,
         metadata: dict[str, Any] | None = None,
+        deltas: tuple[list[str], list[str]] | None = None,
     ) -> tree.NodeEval:
         child_solved = list(result.solved_tasks)
         child_unsolved = list(result.unsolved_tasks)
@@ -1284,6 +1881,10 @@ class SelfEvolvePipeline:
                 child_solved=child_solved,
                 child_unsolved=child_failed,
             )
+        if self.cfg.gate_basis == "task_mean" and deltas is not None:
+            # The caller already computed them (``_finalize``: claimed tasks by mean score,
+            # canary drops).
+            improved_tasks, regressed_tasks = list(deltas[0]), list(deltas[1])
         # Stamp every eval row with the identity of the panel it was scored on.
         # A curve is only readable if its points share a denominator, and the
         # way that fails is silent: mini_dev_0801's one apparent improvement was
@@ -1295,6 +1896,13 @@ class SelfEvolvePipeline:
         metadata = dict(metadata or {})
         metadata.setdefault("panel_digest", _panel_digest(panel))
         metadata.setdefault("panel_size", len(panel))
+        if self.cfg.lineage_history:
+            try:
+                metadata["campaign_record"] = self._campaign_record()
+            except Exception as exc:  # noqa: BLE001 — bookkeeping must never lose the eval row
+                self.log.warning("campaign record failed: %s", exc)
+        if self.cfg.gate_basis == "task_mean":
+            result = dataclasses.replace(result, score=self._task_mean_eval_score(result, metadata))
         return tree.upsert_node_eval(
             self.conn,
             campaign=self.cfg.campaign,
@@ -1494,6 +2102,14 @@ class SelfEvolvePipeline:
                 if node and node.status == "in_progress":
                     tree.update_node(self.conn, self.child_node.id, status="failed")
         except Exception:
+            pass
+        try:                    # R68(4): close this pipeline's open iteration row too
+            with tree.transaction(self.conn):
+                self.conn.execute(
+                    "UPDATE iteration_outcomes SET outcome = 'failed', reason = ? "
+                    "WHERE pipeline_id = ? AND outcome = 'running'",
+                    (f"pipeline failed: {msg}"[:500], self.pipeline_id))
+        except Exception:  # noqa: BLE001, S110 — best effort, like the node update above
             pass
         self.log.error("pipeline %s marked failed: %s", self.pipeline_id, msg)
 
@@ -1940,7 +2556,9 @@ class SelfEvolvePipeline:
         adaptive_mode = (
             self.cfg.adaptive_subset_enabled and self.cfg.subset_label == "full"
         )
-        if self.cfg.baseline_logs:
+        if self.cfg.baseline_from and self.parent_node.parent_id is None and not adaptive_mode:
+            result = self._baseline_from_result(self.cfg.baseline_from)          # R30
+        elif self.cfg.baseline_logs:
             self.log.info("using --baseline-logs %s as parent score", self.cfg.baseline_logs)
             result = eval_runner.parse_existing_result_dir(self.cfg.baseline_logs)
             # If the user provided a full-benchmark baseline but is running on
@@ -2028,7 +2646,8 @@ class SelfEvolvePipeline:
                 node_id=self.parent_node.id,
                 eval_kind="subset_final",
                 result=result,
-                metadata={"basis": "baseline_subset"},
+                metadata={"basis": "baseline_from" if getattr(result, "baseline_from", None)
+                          else "baseline_subset"},
             )
             result_for_pool = result
 
@@ -2039,24 +2658,146 @@ class SelfEvolvePipeline:
         # entirely (the root is the floor every merge candidate is compared
         # against). Use the same subset_final score search_eval_by_node reads, so
         # nodes.score and the eval agree.
+        root_score = result_for_pool.score
+        if self.cfg.gate_basis == "task_mean":
+            # R37(2): the same R29 mean _persist_node_eval_result stored on the subset_final
+            # row (a no_change child copies parent_node.score, so it must be the mean too).
+            mean_score, _means = _mean_node_score(result_for_pool, self.hooks.sample_scores)
+            if mean_score is not None:
+                root_score = mean_score
         tree.update_node(
             self.conn,
             self.parent_node.id,
             status="completed",
-            score=result_for_pool.score,
+            score=root_score,
         )
         self.parent_node = tree.get_node(self.conn, self.parent_node.id)
         self.log.info(
             "parent score: %.4f (%d failing tasks recorded)",
-            result_for_pool.score, len(result_for_pool.failed_task_names),
+            root_score, len(result_for_pool.failed_task_names),
         )
+        if self.cfg.lineage_history:
+            self._stamp_campaign_record()
         # If this parent is a root (parent_id IS NULL), refresh its works.md
         # with the final baseline summary now that we have a real score +
         # failing-tasks list. Non-root parents have iteration-driven
         # works.md written by _create_child_node and aren't touched here.
         if self.parent_node.parent_id is None:
             self._write_root_works_md(self.parent_node, pending=False)
+        if self.cfg.infra_abort_rate is not None:
+            self._abort_if_infra_rate(result_for_pool)
+        if self._hook_on("after_eval"):
+            self._after_eval("adjudicated")
         self._populate_passing_pool(result=result_for_pool)
+
+    def _baseline_from_result(self, jobs) -> eval_runner.EvalResult:
+        """R30: the root's baseline eval from a stored k-sample job; nothing is run.
+
+        Checked again here (commit, task set, k, infra; the launcher also checked the
+        protocol). Raises BaselineFromError on any mismatch.
+        """
+        from beagle.algorithms.darwinx import baseline_from as bf
+        tasks = [str(t) for t in (self.cfg.subset_tasks or [])]
+        k = max(1, int(getattr(self.cfg, "mini_eval_k_samples", 1) or 1))
+        repo = str(self.worktree.monet_dir) if self.__dict__.get("worktree") else \
+            str(getattr(self.cfg, "repo_root", "") or "") or None       # R56: bookkeeping parent
+        for line in bf.check(jobs, root_sha=self.parent_node.commit_sha or "", tasks=tasks, k=k,
+                             repo=repo, hooks=self.hooks,
+                             bookkeeping=self._lineage_files().is_bookkeeping):
+            self.log.info("%s", line)
+        if bf.is_multi(jobs):
+            # R43: one job_log_path for the root's eval row: the panel's samples, linked.
+            job = str(bf.combined_job(jobs, tasks, Path(self.campaign_dir) / "baseline_from_job",
+                                      self.hooks))
+            self.log.info("baseline_from: combined %d jobs into %s", len(jobs), job)
+        else:
+            job = str(jobs)
+        result = eval_runner._build_eval_result(
+            bf.eval_raw(job, tasks=tasks, k=k, hooks=self.hooks), Path(job),
+            subset=f"full@avg{k}", task_names=tasks,
+        )
+        result.baseline_from = job
+        self.log.info("root %s scored from baseline_from %s; no baseline job started",
+                      self.parent_node.id, job)
+        return result
+
+    def _infra_sample_rows(self, result) -> list[dict]:
+        """Sample rows from the on-disk run.json, before absorption collapses them.
+
+        ``result.raw`` is the post-absorption aggregate (one row per task, INFRA
+        trials already removed). The gate has to see the trials that were run.
+        """
+        job = getattr(result, "job_dir", None)
+        if job:
+            path = Path(job) / "run.json"
+            if path.is_file():
+                try:
+                    raw = json.loads(path.read_text())
+                except (OSError, json.JSONDecodeError):
+                    raw = {}
+                rows = raw.get("per_task_results") if isinstance(raw, dict) else None
+                if rows:
+                    return list(rows)
+            # R48: a job without per-sample run.json rows (a baseline_from list's combined dir,
+            # an evaluate run dir): one row per sample, INFRA when the benchmark voids it.
+            samples = self._sample_dir_rows(Path(job))
+            if samples:
+                return samples
+        return list((getattr(result, "raw", None) or {}).get("per_task_results") or [])
+
+    def _sample_dir_rows(self, job: Path) -> list[dict]:
+        """R48: one row per sample of ``job`` (``hooks.sample_scores(samples=True)``): an
+        ``INFRA:`` row for a void sample, else its score. [] when the hook reads nothing."""
+        try:
+            got = self.hooks.sample_scores(job, samples=True) or {}
+        except Exception as exc:  # noqa: BLE001 — no rows: the caller falls back
+            self.log.warning("sample_scores(%s) failed: %s", job, exc)
+            return []
+        rows: list[dict] = []
+        for task, samples in got.items():
+            for s in samples or []:
+                if not isinstance(s, dict):
+                    continue
+                name = str(s.get("sample") or task)
+                if s.get("void"):
+                    rows.append({"task_id": name, "reward": None, "error": f"INFRA: {s['void']}"})
+                elif s.get("score") is None:
+                    rows.append({"task_id": name, "reward": None, "error": "INFRA: no score"})
+                else:
+                    rows.append({"task_id": name, "reward": float(s["score"]), "error": None})
+        return rows
+
+    def _abort_if_infra_rate(self, result) -> None:
+        """``infra_abort_rate``: stop before propose when more than that share of the baseline
+        samples are INFRA. Called only when the field is set."""
+        limit = float(self.cfg.infra_abort_rate)
+        rows = self._infra_sample_rows(result)
+        if not rows:
+            return
+        infra: list[tuple[str, str]] = []
+        for row in rows:
+            err = str(row.get("error") or "").strip()
+            if err.startswith("INFRA") or (row.get("reward") is None and err):
+                infra.append((str(row.get("task_id") or "?"), err[:400]))
+        ratio = len(infra) / len(rows)
+        self.log.info(
+            "baseline INFRA rate %.0f%% (%d/%d samples), abort above %.0f%%",
+            100 * ratio, len(infra), len(rows), 100 * limit,
+        )
+        if ratio <= limit:
+            return
+        reason = f"INFRA rate {100 * ratio:.0f}%"
+        body = "\n".join([reason] + [f"- {tid}: {err}" for tid, err in infra]) + "\n"
+        for node in (self.__dict__.get("child_node"), self.parent_node):
+            if node is None:
+                continue
+            path = getattr(node, "effort_md_path", None) or getattr(node, "works_md_path", None)
+            if not path:
+                continue
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write("\n" + body)
+            tree.update_node(self.conn, node.id, status="failed")
+        raise RuntimeError(reason)
 
     def _populate_passing_pool(self, result: eval_runner.EvalResult | None = None) -> None:
         """Fill self.passing_for_canary (Layer-3 canary picker) = parent solves
@@ -2180,6 +2921,22 @@ class SelfEvolvePipeline:
             # `try_claim_tasks` preserves input order, but re-sort defensively
             # in case a future refactor changes that contract.
             return self._sort_by_repair_value(claimed)
+        if self.cfg.claim_active_failing_only:
+            active = self._active_tasks()
+            if active:
+                # R70 (claim_active_failing_only): claimed = active tasks with >= 1 failing parent
+                # sample, in config order; fewer than n_failure_tasks claims fewer. Never a canary or
+                # any other non-active task.
+                failing, passing = [], []
+                for task in active:
+                    scores = self._parent_ksample_scores(task)[0]
+                    (failing if any(v <= 0.99 for v in scores) else passing).append(task)
+                self.log.info("claim from active tasks only: failing %s; no failing parent sample %s",
+                              failing or "-", passing or "-")
+                return tree.try_claim_tasks(
+                    self.conn, campaign=self.cfg.campaign, subset=self.cfg.subset_label,
+                    candidate_tasks=failing, k=self.cfg.n_failure_tasks,
+                    pipeline_id=self.pipeline_id, parent_id=self.parent_node.id)
         subset_filter = self.cfg.subset_tasks or None
         return pool.pick_and_claim(
             self.conn,
@@ -2191,9 +2948,31 @@ class SelfEvolvePipeline:
             parent_id=self.parent_node.id,
         )
 
+    def _active_tasks(self) -> list[str]:
+        """R70: the active tasks (``benchmark.options.priority_tasks``, which the launcher passes
+        as DARWINX_EVAL_PRIORITY_TASKS; matched as the claim pool matches them, in that order)
+        of this run's subset, canaries left out. [] unless ``claim_active_failing_only``."""
+        if not self.cfg.claim_active_failing_only:
+            return []
+        needles = pool._priority_substrings()
+        subset = [str(t) for t in (self.cfg.subset_tasks or [])]
+        canaries = {str(t) for t in (self.cfg.guard_canary_tasks or [])}
+        out: list[str] = []
+        for needle in needles:
+            out += [t for t in subset if needle in t.lower() and t not in out and t not in canaries]
+        return out
+
+    def _unclaimed_active(self) -> list[str]:
+        """R70: active tasks this pipeline did not claim; still in the mini-eval as no-drop rows
+        (canary rows). [] unless ``claim_active_failing_only``."""
+        claimed = set(self.claimed_tasks or [])
+        return [t for t in self._active_tasks() if t not in claimed]
+
     def _phase3_loop(self) -> None:
         assert self.parent_node and self.child_node and self.worktree
         tree.update_pipeline(self.conn, self.pipeline_id, status="evolving")
+        if self.cfg.gate_basis == "task_mean":
+            self._ensure_parent_topup()
 
         self.claimed_tasks = self._acquire_claimed_tasks()
         if not self.claimed_tasks:
@@ -2364,7 +3143,8 @@ class SelfEvolvePipeline:
                 )
                 time.sleep(delay)
 
-    def _run_mini_eval(self, mini_tasks: list[str], *, iteration: int, _k_override: int | None = None):
+    def _run_mini_eval(self, mini_tasks: list[str], *, iteration: int, _k_override: int | None = None,
+                       _job_suffix: str = "", _cwd: Path | None = None):
         """Run the inner-loop mini-eval, denoised to an avg@k majority vote when
         ``cfg.mini_eval_k_samples > 1``.
 
@@ -2373,14 +3153,18 @@ class SelfEvolvePipeline:
         so the call site is identical whether we ran k=1 (legacy single trial)
         or k>=3 (majority vote per task). Reuses ``run_subset_sampled`` so the
         candidate-commit injection / Express relay / cluster path is unchanged.
+
+        ``_job_suffix`` / ``_cwd`` serve the task_mean gate's extra draws (R58/R66): a
+        distinct job name, and a parent-commit eval dir. Their defaults change nothing.
         """
         env_k = os.environ.get("DARWINX_EVAL_MINI_EVAL_K", "").strip()
         k = _k_override if _k_override else max(1, int(env_k) if env_k.isdigit() else int(self.cfg.mini_eval_k_samples))
-        job_name = f"iter_{iteration}_{self.pipeline_id}"
+        job_name = f"iter_{iteration}_{self.pipeline_id}{_job_suffix}"
+        eval_cwd = _cwd or self.worktree.eval_dir
         tee = getattr(self, "run_log_path", None)
         if k <= 1:
             res = eval_runner.run_subset(
-                config_path=self.cfg.config_path, cwd=self.worktree.eval_dir,
+                config_path=self.cfg.config_path, cwd=eval_cwd,
                 task_names=mini_tasks, job_name=job_name, tee_log_path=tee,
             )
             # k=1 has no sampling spread; pass-rate degrades to the binary reward.
@@ -2390,7 +3174,7 @@ class SelfEvolvePipeline:
                 pass
             return res
         sres = eval_runner.run_subset_sampled(
-            config_path=self.cfg.config_path, cwd=self.worktree.eval_dir,
+            config_path=self.cfg.config_path, cwd=eval_cwd,
             task_names=mini_tasks, k_samples=k, job_name=job_name, tee_log_path=tee,
         )
         # Majority vote over k samples -> denoised 0/1 per task. Kept as the
@@ -2420,7 +3204,10 @@ class SelfEvolvePipeline:
         verdict is BORDERLINE (coin-flip band 0.34-0.67) and DARWINX_GATE_ESCALATE_K>k
         is set, re-runs the SAME tasks at the higher k before the accept/revert
         decision. Protects the rare real improver from k-noise without paying high-k
-        on clear-cut cases. Default OFF (env unset => behaviour unchanged)."""
+        on clear-cut cases. Default OFF (env unset => behaviour unchanged).
+
+        Under gate_basis: task_mean the borderline re-run is replaced by
+        :meth:`_redraw_ambiguous_claimed`."""
         res = self._run_mini_eval(mini_tasks, iteration=iteration)
         env_k = os.environ.get("DARWINX_EVAL_MINI_EVAL_K", "").strip()
         base_k = max(1, int(env_k) if env_k.isdigit() else int(self.cfg.mini_eval_k_samples))
@@ -2428,6 +3215,8 @@ class SelfEvolvePipeline:
             esc_k = int(os.environ.get("DARWINX_GATE_ESCALATE_K", "0") or "0")
         except ValueError:
             esc_k = 0
+        if self.cfg.gate_basis == "task_mean":
+            return self._redraw_ambiguous_claimed(res, iteration=iteration, base_k=base_k, esc_k=esc_k)
         score = getattr(res, "score", None)
         if esc_k > base_k and score is not None and 0.34 <= float(score) <= 0.67:
             self.log.info(
@@ -2436,6 +3225,76 @@ class SelfEvolvePipeline:
             )
             return self._run_mini_eval(mini_tasks, iteration=iteration, _k_override=esc_k)
         return res
+
+    def _redraw_ambiguous_claimed(self, res, *, iteration: int, base_k: int, esc_k: int):
+        """gate_basis: task_mean. When ``esc_k`` (DARWINX_GATE_ESCALATE_K) is above the screen k,
+        a claimed task whose screen pass rate is exactly 1/3 or 2/3 is re-run alone at ``esc_k``
+        and the redrawn rate and sample scores replace the screen's before accept/revert. Clear
+        rates (0 or 1) and canaries stay on the cheap screen. The redraw is recorded in
+        ``escalate.json`` beside the screen job. Sample scores come from ``hooks.sample_scores``."""
+        from .gate_units import node_score, pass_and_partial
+        rates = dict(getattr(res, "task_pass_rates", None) or {})
+        ambiguous = [
+            t for t in (self.claimed_tasks or [])
+            if _pass_rate_is_one_or_two_thirds(rates.get(t, -1.0))
+        ]
+        if not (esc_k > base_k and ambiguous):
+            return res
+        self.log.info(
+            "[gate] claimed tasks at 1/3 or 2/3 %s (k=%d) -> redraw at k=%d before the verdict",
+            {t: rates[t] for t in ambiguous}, base_k, esc_k,
+        )
+        esc = self._run_mini_eval(
+            ambiguous, iteration=iteration, _k_override=esc_k, _job_suffix="_escalate",
+        )
+        rewards = dict(getattr(res, "task_rewards", None) or {})
+        esc_rates = dict(getattr(esc, "task_pass_rates", None) or {})
+        esc_rewards = dict(getattr(esc, "task_rewards", None) or {})
+        scores = self._job_scores(getattr(res, "job_dir", None))
+        esc_scores = self._job_scores(getattr(esc, "job_dir", None))
+        replaced: dict[str, float] = {}
+        for task_id in ambiguous:
+            if task_id not in esc_rates:
+                self.log.info(
+                    "[gate] escalate task %s produced no k=%d rate; keeping the k=%d rate",
+                    task_id, esc_k, base_k,
+                )
+                continue
+            rates[task_id] = float(esc_rates[task_id])
+            rewards[task_id] = float(esc_rewards.get(
+                task_id, 1.0 if rates[task_id] >= 0.5 else 0.0,
+            ))
+            if esc_scores.get(task_id):
+                scores[task_id] = list(esc_scores[task_id])
+            replaced[task_id] = rates[task_id]
+        means = {t: pass_and_partial(v)[1] for t, v in scores.items()}
+        if rates and _fractional_gate_on():
+            score = sum(rates.values()) / len(rates)
+        else:
+            score = sum(rewards.values()) / len(rewards) if rewards else 0.0
+        if means:
+            score = node_score(means)
+        counts = {t: len(v) for t, v in scores.items()}
+        n_trials = sum(counts.values()) if counts else int(getattr(res, "n_trials", 0) or 0)
+        note = {
+            "screen_k": base_k,
+            "escalate_k": esc_k,
+            "redrawn": dict(replaced),
+            "escalate_job_dir": str(getattr(esc, "job_dir", "")),
+        }
+        try:
+            (Path(res.job_dir) / "escalate.json").write_text(
+                json.dumps(note, indent=2, sort_keys=True) + "\n"
+            )
+        except (OSError, TypeError):
+            self.log.warning("could not write escalate.json under %s", getattr(res, "job_dir", None))
+        self.log.info("[gate] escalate redraw applied %s", note["redrawn"])
+        return SimpleNamespace(
+            job_dir=res.job_dir, score=score, n_trials=n_trials,
+            n_errors=0, task_rewards=rewards, task_pass_rates=rates,
+            task_partial_means=means, task_scores=scores,
+            task_sample_counts=counts, escalate_job_dir=getattr(esc, "job_dir", None),
+        )
 
     def _mini_eval_net_gain(self, outcome: IterationOutcome) -> int:
         return self._resolver_mini_eval_stats(outcome).net_gain
@@ -2947,6 +3806,8 @@ class SelfEvolvePipeline:
             return True
 
     def _mini_eval_accepts(self, outcome: IterationOutcome) -> bool:
+        if self.cfg.gate_basis == "task_mean" and self.cfg.pipeline_kind != "regression_resolve":
+            return self._task_mean_accepts(outcome)
         if self.cfg.pipeline_kind != "regression_resolve":
             rv = self._reasoned_verdict_decision(outcome)
             if rv is not None:
@@ -2964,6 +3825,1057 @@ class SelfEvolvePipeline:
             )
             and stats.rate_margin >= self.cfg.resolver_mini_eval_min_rate_margin
         )
+
+    # ── gate_basis: task_mean (R29 and the canary loop: R42, R51, R58, R63, R66) ────────────
+    # Everything below runs only when cfg.gate_basis == "task_mean". The per-task sample
+    # scores come from the benchmark through self.hooks.sample_scores(job_dir).
+
+    def _job_scores(self, job) -> dict[str, list[float]]:
+        """task -> sample scores of one eval job, via the benchmark hook; {} when unreadable."""
+        if not job:
+            return {}
+        try:
+            got = self.hooks.sample_scores(job) or {}
+        except Exception as exc:  # noqa: BLE001 — a hook must never break the gate
+            self.log.warning("sample_scores(%s) failed: %s", job, exc)
+            return {}
+        return {str(t): [float(v) for v in vals] for t, vals in got.items() if vals}
+
+    def _task_mean_accepts(self, outcome: IterationOutcome) -> bool:
+        """The task_mean Layer-3 decision for a non-resolver node: an env-lane node takes the
+        env gate, a code-lane node the code gate; otherwise the reasoned verdict when it is on,
+        else the skill gate."""
+        if self._is_env_node():
+            return self._env_gate_accepts(outcome)
+        if self._is_code_node():
+            return self._code_gate_accepts(outcome)
+        rv = self._reasoned_verdict_decision(outcome)
+        if rv is not None:
+            return rv
+        return self._skill_gate_accepts(outcome)
+
+    # ── Lanes (skill_rate / env_rate): skill, code and env nodes ─────────────────────────
+    # With both rates unset (the default) every node is a skill node: MAIN's single lane.
+
+    def _env_rate(self) -> float:
+        """Fraction of nodes drawn as env nodes (``env_rate``); unset = 0."""
+        try:
+            return min(1.0, max(0.0, float(self.cfg.env_rate or 0.0)))
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _is_code_node(self) -> bool:
+        """Whether this node is in the code lane: ``skill_rate`` 0 with no env lane.
+        ``skill_rate`` unset (the default) never draws one."""
+        if self.cfg.skill_rate is None:
+            return False
+        cached = self.__dict__.get("_code_node")
+        if cached is not None:
+            return cached
+        skill = self.cfg.skill_rate
+        decided = skill is not None and float(skill) <= 0.0 and self._env_rate() <= 0.0
+        self._code_node = decided
+        if decided:
+            self._record_variant_kind("code")
+            self.log.info("CODE node: edits the code lane's scope only (skill_rate=0)")
+        return decided
+
+    def _is_env_node(self) -> bool:
+        """Whether this node is in the env lane, drawn from a hash of the pipeline id at
+        ``env_rate`` (1 draws every node). ``env_rate`` unset (the default) never draws one."""
+        if not self.cfg.env_rate:
+            return False
+        cached = self.__dict__.get("_env_node")
+        if cached is not None:
+            return cached
+        decided = False
+        try:
+            rate = self._env_rate()
+            if rate >= 1.0:
+                decided = True
+            elif rate > 0.0:
+                import hashlib
+                digest = hashlib.sha1(f"env:{self.pipeline_id}".encode()).digest()
+                decided = int.from_bytes(digest[:4], "big") / 0xFFFFFFFF < rate
+        except Exception as exc:  # noqa: BLE001
+            self.log.debug("env lottery skipped (%s); treating as a skill node", exc)
+            decided = False
+        self._env_node = decided
+        if decided:
+            self._record_variant_kind("env")
+            self.log.info("ENV node: edits the env lane's scope only (rate=%.2f, target=%s)",
+                          self._env_rate(), self.cfg.env_target or "")
+        return decided
+
+    def _is_lane_node(self) -> bool:
+        """An env or code node: no skill-node evidence, its own template, scope and gate."""
+        return self._is_env_node() or self._is_code_node()
+
+    def _lane_scope(self, lane: str) -> dict:
+        """``hooks.lane_scope(lane)`` normalised: ``allow`` / ``deny`` path prefixes (with a
+        trailing slash), ``tree`` and ``python`` ("" = this interpreter); {} when the benchmark
+        gives none or the hook fails."""
+        try:
+            got = self.hooks.lane_scope(lane) or {}
+        except Exception as exc:  # noqa: BLE001 — a hook must never break the iteration
+            self.log.warning("lane_scope(%s) failed: %s", lane, exc)
+            return {}
+        if not isinstance(got, dict):
+            return {}
+
+        def prefixes(key: str) -> list[str]:
+            return [str(p).strip().strip("/") + "/" for p in (got.get(key) or []) if str(p).strip("/ ")]
+
+        out = {"allow": prefixes("allow"), "deny": prefixes("deny"),
+               "tree": str(got.get("tree") or "").strip().strip("/"),
+               "python": str(got.get("python") or "").strip()}
+        return out if out["allow"] else {}
+
+    def _lane_scope_violations(self, diff_text: str) -> list[str]:
+        """Layer 2 for a lane node: every changed path must sit under the lane's ``allow``
+        prefixes and outside its ``deny`` prefixes. The lineage bookkeeping files (R37(5)) are
+        exempt. No scope from the benchmark: nothing to check."""
+        lane = "env" if self._is_env_node() else "code"
+        scope = self._lane_scope(lane)
+        if not scope:
+            return []
+        lf = self._lineage_files()
+        out: list[str] = []
+        for path in dict.fromkeys(_diff_paths(diff_text or "")):
+            if lf.is_bookkeeping(path):
+                continue
+            if not any(path.startswith(a) for a in scope["allow"]):
+                out.append(f"{lane}-scope: {path} is outside {', '.join(scope['allow'])}")
+            elif any(path.startswith(d) for d in scope["deny"]):
+                out.append(f"{lane}-scope: {path} is inside {', '.join(scope['deny'])}")
+        return out
+
+    def _gate_tolerance(self) -> str:
+        """R42: ``fixed`` (0.05 claimed / regression margin canary) or ``parent_sd``."""
+        mode = str(getattr(self.cfg, "gate_tolerance", "fixed") or "fixed")
+        return mode if mode in ("fixed", "parent_sd") else "fixed"
+
+    def _canary_escalate_k(self) -> int:
+        """Extra samples drawn per tripped canary (and, with escalate_claimed, per deciding
+        claimed task). 0 / unset leaves the screen decision."""
+        try:
+            return max(0, int(self.cfg.canary_escalate_k or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _attach_task_mean_scores(self, outcome: IterationOutcome, mini) -> None:
+        """Per-task sample scores of the mini-eval onto the outcome; the pass rate becomes the
+        share of samples above 0.99 and the mini-eval score the mean of per-task means."""
+        from .gate_units import node_score, units_from_scores
+        scores = getattr(mini, "task_scores", None)
+        if not isinstance(scores, dict):
+            scores = self._job_scores(getattr(mini, "job_dir", None))
+        scores = {str(t): [float(v) for v in vals] for t, vals in scores.items() if vals}
+        rates, means = units_from_scores(scores)
+        outcome.scores_per_task = scores
+        outcome.partial_means_per_task = means
+        if rates:
+            outcome.pass_rates_per_task = {**outcome.pass_rates_per_task, **rates}
+        if means:
+            outcome.mini_eval_score = node_score(means)
+
+    def _claimed_mean_verdict(self, outcome: IterationOutcome, label: str) -> str:
+        """R29 mini-eval rule over the claimed tasks' mean scores.
+
+        ``missing`` when a claimed task has no child measurement; ``down`` when a
+        claimed child mean is below parent mean - tol (0.05, or R42's parent sd); ``keep``
+        when at least one meets ``claim_rose``; otherwise ``no_change``. Parent means come
+        from the parent's stored k samples. A task without sample scores on a side uses that
+        side's pass rate, which is its mean under a binary grader.
+        """
+        from .gate_units import claim_tolerance, claimed_verdict, format_mean
+        mode = self._gate_tolerance()
+        child: dict[str, float] = {}
+        parent: dict[str, float] = {}
+        tol: dict[str, float] = {}
+        for task in self.claimed_tasks:
+            mean = (outcome.partial_means_per_task or {}).get(task)
+            if mean is None:
+                mean = outcome.pass_rates_per_task.get(task)
+            if mean is None:
+                self.log.info("%s gate: %s has no k-sample mean", label, task)
+                return "missing"
+            rate, parent_mean, source = self._parent_ksample_pass_rate(task)
+            if parent_mean is None:
+                parent_mean = rate
+            if parent_mean is None:
+                parent_mean, source = 0.0, "root baseline absent"
+            try:   # the printed ``mean 0.62 (3/5)`` and, in parent_sd mode, the R42 tolerance
+                parent_scores = self._parent_ksample_scores(task)[0]
+            except Exception:  # noqa: BLE001 — the print must not decide
+                parent_scores = []
+            child[task], parent[task] = float(mean), float(parent_mean)
+            tol[task] = claim_tolerance(parent_scores, mode)
+            self.log.info(
+                "%s gate %s child %s parent %s child_mean=%.3f parent_mean=%.3f tol=%.3f source=%s",
+                label, task, format_mean((outcome.scores_per_task or {}).get(task)),
+                format_mean(parent_scores), child[task], parent[task], tol[task], source,
+            )
+        verdict, tasks = claimed_verdict(child, parent, tol)
+        self.log.info("%s gate verdict %s %s", label, verdict, tasks)
+        return verdict
+
+    def _code_gate_accepts(self, outcome: IterationOutcome) -> bool:
+        """R29: claimed means within tolerance of the parent, one up per claim_rose; canaries
+        hold (the comparison already stored on the outcome)."""
+        if not outcome.canary_passed:
+            self.log.info("code gate: canary did not hold %s", outcome.failed_canary_tasks)
+            return False
+        return self._claimed_mean_verdict(outcome, "code") == "keep"
+
+    def _skill_gate_accepts(self, outcome: IterationOutcome) -> bool:
+        """Same rule as the code gate, for a skill (default-lane) node. A flat child is
+        ``no_change``; ``_skill_gate_detail`` records why."""
+        self._skill_gate_detail = "reject"
+        if not outcome.canary_passed:
+            self._skill_gate_detail = "canary"
+            self.log.info("skill gate: canary did not hold %s", outcome.failed_canary_tasks)
+            return False
+        verdict = self._claimed_mean_verdict(outcome, "skill")
+        self._skill_gate_detail = verdict
+        return verdict == "keep"
+
+    def _env_gate_accepts(self, outcome: IterationOutcome) -> bool:
+        """Env node: the canaries hold, and every env repro test passes on the node's env
+        patches where it fails or hangs on the parent's. The fault counts are a report only."""
+        self._env_gate_error = None
+        if not outcome.canary_passed:
+            self.log.info("env gate: canary did not hold %s", outcome.failed_canary_tasks)
+            return False
+        tasks = self._env_theme_tasks()
+        child = self._fault_count(getattr(outcome, "mini_eval_job_dir", None), tasks)
+        parent, source = self._parent_fault_count(tasks)
+        self.log.info("env report infra+variance child=%s parent=%s source=%s (not a gate)",
+                      child, parent, source)
+        return self._env_repro_holds()
+
+    def _env_theme_tasks(self) -> list[str]:
+        return [str(task) for task in (self.cfg.subset_tasks or [])]
+
+    def _fault_count(self, job_dir, tasks: list[str]) -> int | None:
+        """Void (infra) samples plus tasks whose sample scores are not all equal, from
+        ``hooks.sample_scores(samples=True)``; None without at least two samples of a task."""
+        if not job_dir or not Path(job_dir).is_dir():
+            return None
+        try:
+            rows = self.hooks.sample_scores(job_dir, samples=True) or {}
+        except Exception as exc:  # noqa: BLE001 — a report must never break the gate
+            self.log.warning("sample_scores(%s) failed: %s", job_dir, exc)
+            return None
+        wanted = {self._base_task(t) for t in tasks}
+        infra, vary, most = 0, 0, 0
+        for task, samples in rows.items():
+            if wanted and self._base_task(task) not in wanted:
+                continue
+            samples = [r for r in samples if isinstance(r, dict)]
+            most = max(most, len(samples))
+            infra += sum(1 for r in samples if r.get("void"))
+            scores = {round(float(r.get("score") or 0.0), 4) for r in samples if not r.get("void")}
+            vary += int(len(scores) > 1)
+        return None if most < 2 else infra + vary
+
+    def _parent_fault_count(self, tasks: list[str]) -> tuple[int | None, str]:
+        """``_fault_count`` of the nearest ancestor with a readable eval job."""
+        node = self.parent_node
+        seen: set[str] = set()
+        while node is not None and node.id not in seen:
+            seen.add(node.id)
+            jobs: list[str] = []
+            if getattr(node, "job_log_path", None):
+                jobs.append(str(node.job_log_path))
+            try:
+                rows = self.conn.execute(
+                    "SELECT job_log_path FROM node_evals WHERE node_id = ? AND job_log_path IS NOT NULL",
+                    (node.id,),
+                ).fetchall()
+                jobs.extend(str(row[0]) for row in rows if row[0])
+            except Exception as exc:  # noqa: BLE001 — a report must never break the gate
+                self.log.debug("node_evals lookup for %s failed: %s", node.id, exc)
+            for job in jobs:
+                count = self._fault_count(job, tasks)
+                if count is not None:
+                    return count, job
+            if not node.parent_id:
+                break
+            node = tree.get_node(self.conn, node.parent_id)
+        return None, ""
+
+    def _note_gate_error(self, message: str) -> bool:
+        self._env_gate_error = message
+        self.log.info("%s", message)
+        return False
+
+    def _apply_env_patches(self, repo_root: Path, patch_dir: Path) -> bool:
+        """Apply ``patch_dir``'s env patches to ``repo_root`` through ``hooks.env_gate``; a
+        refusal (or a hook error) is a gate error."""
+        try:
+            refused = self.hooks.env_gate(repo_root, patch_dir)
+        except Exception as exc:  # noqa: BLE001
+            refused = f"{type(exc).__name__}: {exc}"
+        if refused:
+            return self._note_gate_error(f"env gate error: {refused}")
+        return True
+
+    def _run_repro(self, python: str, test: Path, tree_dir: Path, timeout_s: int) -> int:
+        """Run one env repro test against one tree. 124 = still running at the cap."""
+        try:
+            proc = subprocess.run([python, str(test), str(tree_dir)], timeout=timeout_s,
+                                  capture_output=True, text=True, check=False)
+        except subprocess.TimeoutExpired:
+            return 124
+        return int(proc.returncode)
+
+    def _copy_tree(self, src_root: Path, dest_root: Path, name: str) -> bool:
+        src = src_root / name
+        if not name or not src.is_dir():
+            return False
+        dest = dest_root / name
+        if dest.exists():
+            shutil.rmtree(dest)
+        shutil.copytree(src, dest)
+        return True
+
+    def _env_repro_holds(self) -> bool:
+        """Each ``<env dir>/test_*.py`` fails (exit 1) or hangs on the parent's tree with the
+        parent's env patches and exits 0 on it with the node's. The env dir is the first
+        ``allow`` prefix of ``hooks.lane_scope("env")``, the tree its ``tree``, and the tests run
+        under its ``python`` (default: this interpreter). Any other exit, or a missing piece, is a
+        gate error, not a reproduction."""
+        if self.worktree is None or self.parent_node is None:
+            return self._note_gate_error("env gate error: no worktree or parent")
+        scope = self._lane_scope("env")
+        if not scope or not scope["tree"]:
+            return self._note_gate_error("env gate error: the benchmark gives no env lane scope")
+        env_dir = scope["allow"][0].rstrip("/")
+        monet = Path(self.worktree.monet_dir)
+        tests = sorted(monet.glob(f"{env_dir}/test_*.py"))
+        if not tests:
+            return self._note_gate_error(f"env gate error: no {env_dir}/test_*.py")
+        parent_sha = self.parent_node.commit_sha or ""
+        if not parent_sha:
+            return self._note_gate_error("env gate error: parent commit missing")
+        python = scope.get("python") or sys.executable
+        name = scope["tree"]
+        import tempfile
+        scratch = Path(tempfile.mkdtemp(prefix="env-parent-"))
+        parent_tree = Path(tempfile.mkdtemp(prefix="env-parent-tree-"))
+        node_tree = Path(tempfile.mkdtemp(prefix="env-node-tree-"))
+        try:
+            added = subprocess.run(["git", "worktree", "add", "--detach", str(scratch), parent_sha],
+                                   cwd=str(monet), capture_output=True, text=True, check=False)
+            if added.returncode != 0:
+                return self._note_gate_error(
+                    "env gate error: parent worktree failed " + (added.stderr or "")[:200])
+            if not (self._copy_tree(scratch, parent_tree, name)
+                    and self._copy_tree(scratch, node_tree, name)):
+                return self._note_gate_error(f"env gate error: {name}/ missing at the parent")
+            if not self._apply_env_patches(parent_tree, scratch / env_dir):
+                return False
+            if not self._apply_env_patches(node_tree, monet / env_dir):
+                return False
+            for test in tests:
+                parent_code = self._run_repro(python, test, parent_tree / name, 60)
+                self.log.info("env repro parent %s exit=%s", test.name, parent_code)
+                if parent_code not in (1, 124):
+                    return self._note_gate_error(
+                        f"env gate error: parent exit {parent_code} is not a reproduction")
+                node_code = self._run_repro(python, test, node_tree / name, 60)
+                self.log.info("env repro node %s exit=%s", test.name, node_code)
+                if node_code != 0:
+                    if node_code not in (1, 124):
+                        return self._note_gate_error(f"env gate error: node exit {node_code}")
+                    return False
+            return True
+        finally:
+            subprocess.run(["git", "worktree", "remove", "--force", str(scratch)],
+                           cwd=str(monet), capture_output=True, text=True, check=False)
+            shutil.rmtree(scratch, ignore_errors=True)
+            shutil.rmtree(parent_tree, ignore_errors=True)
+            shutil.rmtree(node_tree, ignore_errors=True)
+
+    def _prior_lane_attempts(self) -> str:
+        """Verdicts already recorded on this lane's nodes in this campaign: the reasoned verdict
+        in the node's notes, else an iteration reason that says NO-GO. "" for a skill node."""
+        if self._is_env_node():
+            wanted = "env"
+        elif self._is_code_node():
+            wanted = "code"
+        else:
+            return ""
+        lines: list[str] = []
+        for nid, kind in self._variant_kinds().items():
+            if kind != wanted:
+                continue
+            verdict = ""
+            try:
+                row = self.conn.execute("SELECT notes FROM nodes WHERE campaign = ? AND id = ?",
+                                        (self.cfg.campaign, nid)).fetchone()
+            except Exception:  # noqa: BLE001 — no notes column (MAIN's schema)
+                row = None
+            if row is not None:
+                try:
+                    notes = json.loads(row[0] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    notes = {}
+                if isinstance(notes, dict) and notes.get("excluded_from_selection"):
+                    continue
+                if isinstance(notes, dict):
+                    verdict = str(notes.get("reasoned_verdict") or "").strip()
+            if not verdict:
+                try:
+                    reason = self.conn.execute(
+                        "SELECT reason FROM iteration_outcomes WHERE campaign = ? AND node_id = ? "
+                        "AND reason LIKE '%NO-GO%' ORDER BY iteration", (self.cfg.campaign, nid),
+                    ).fetchone()
+                except Exception:  # noqa: BLE001
+                    reason = None
+                if reason is not None:
+                    verdict = str(reason[0] or "").strip()
+            if verdict:
+                lines.append(f"- {nid}\n{verdict}")
+        return "\n\n".join(lines) if lines else "(none)"
+
+    def _lane_template(self) -> str:
+        """env_implement.md / code_implement.md for a lane node (analyze and implement alike).
+        Core ships neither: they come from ``prompt_dir`` (or DARWINX_GATE_PROMPT_DIR)."""
+        name = "env_implement.md" if self._is_env_node() else "code_implement.md"
+        if not self._template_path(name).is_file():
+            raise FileNotFoundError(
+                f"{name}: a {name.split('_')[0]} lane node needs this template in prompt_dir")
+        return name
+
+    def _lane_context(self, ctx: dict) -> dict:
+        """The lane templates' slots, added only for a lane node."""
+        return {**ctx,
+                "env_target": self.cfg.env_target or "",
+                "env_target_doc": self.cfg.env_target_doc or "",
+                "env_dossier": "",
+                "code_theme": self.cfg.code_theme or "",
+                "code_trace": self.cfg.code_trace or "",
+                "prior_attempts": self._prior_lane_attempts(),
+                "plan_text": ctx.get("plan_text", "")}
+
+    def _task_mean_failed_canaries(self, outcome: IterationOutcome, canary: list[str],
+                                   i: int) -> list[str]:
+        """R29 canary floor: a canary fails when its child mean falls below the parent's
+        k-sample mean minus the regression margin (R42 leaves this floor fixed).
+
+        Before the verdict: R66 re-runs an all-zero task on a strong parent (only with
+        ``rerun_allzero_parent_min``). With ``canary_escalate_k`` a tripped canary draws that
+        many extra samples on child and parent (R58: one batch; R51: not when even the best
+        case cannot hold) and is judged on the pooled means; with ``escalate_claimed`` the
+        deciding claimed tasks join the same batch (R63).
+        """
+        from .gate_units import canary_holds, escalation_unreachable, format_mean, pass_and_partial
+        self._pooled_parent = {}                   # R63: task -> parent scores incl. resamples
+        self._suspect_lines = []
+        self._gate_jobs = []                       # R61: (side, job dir) of the extra draws
+        margin = _regression_margin()
+        extra = self._canary_escalate_k()
+        if self.cfg.rerun_allzero_parent_min is not None:
+            def _parent_mean_of(task: str):
+                scores = self._parent_ksample_scores(task)[0]
+                return pass_and_partial(scores)[1] if scores else None
+
+            try:
+                replaced, self._suspect_lines = self._rerun_suspected_infra(
+                    outcome.mini_eval_job_dir, list(self.claimed_tasks or []) + list(canary or []),
+                    parent_mean_of=_parent_mean_of, iteration=i, suffix="_rerun_infra")
+            except Exception as exc:  # noqa: BLE001 — the zeros stand
+                self.log.warning("suspected-infra check failed: %s", exc)
+                replaced = {}
+            for task_id, scores in replaced.items():
+                child_rate, child_mean = pass_and_partial(scores)
+                outcome.scores_per_task[task_id] = list(scores)
+                outcome.pass_rates_per_task[task_id] = child_rate
+                outcome.partial_means_per_task[task_id] = child_mean
+                outcome.rewards_per_task[task_id] = 1.0 if child_rate >= 0.5 else 0.0
+        escalate: dict[str, list[float]] = {}     # R58: tripped canaries, escalated as one batch
+        verdict: dict[str, bool] = {}
+        for task_id in canary:
+            child_scores = list(outcome.scores_per_task.get(task_id) or [])
+            child_mean = outcome.partial_means_per_task.get(task_id)
+            if child_mean is None:
+                child_mean = outcome.pass_rates_per_task.get(task_id)
+            if child_mean is None:
+                continue
+            parent_scores, source = self._parent_ksample_scores(task_id)
+            if not parent_scores:
+                self.log.info(
+                    "canary %s child %s has no parent k-sample mean; not a regression",
+                    task_id, format_mean(child_scores),
+                )
+                continue
+            parent_mean = pass_and_partial(parent_scores)[1]
+            self.log.info(
+                "canary %s child %s parent %s floor=%.3f tol=%.3f source=%s",
+                task_id, format_mean(child_scores), format_mean(parent_scores),
+                parent_mean - margin, margin, source,
+            )
+            holds = canary_holds(child_mean, parent_mean, margin)
+            if not holds and extra > 0:
+                # R51: no escalation when even all-1.0 extra samples cannot reach the floor.
+                skip_note = escalation_unreachable(
+                    child_scores or [child_mean], parent_scores, margin, extra,
+                    parent_redrawn=len(parent_scores) < 6)   # the batch redraws a parent < 6
+                if skip_note:
+                    self.log.info("canary %s %s", task_id, skip_note)
+                    outcome.escalation_notes[task_id] = skip_note
+                else:
+                    escalate[task_id] = parent_scores      # R58: drawn below, in one batch
+            verdict[task_id] = holds
+        if self.cfg.escalate_claimed:
+            claimed_escalate = self._claimed_escalation(outcome, set(escalate) | set(canary or []))
+            for task_id, parent_scores in claimed_escalate.items():
+                escalate.setdefault(task_id, parent_scores)
+        outcome.escalation_raw = {
+            t: (list(outcome.scores_per_task.get(t) or []), list(escalate[t])) for t in escalate}
+        if escalate:
+            try:
+                pooled = self._escalate_tripped_canaries(dict(escalate), i, outcome.mini_eval_job_dir)
+            except Exception as exc:  # noqa: BLE001 — keep the screen trips
+                for task_id in escalate:
+                    self.log.warning("canary escalation failed for %s: %s", task_id, exc)
+                pooled = {}
+            for task_id, (pooled_parent, pooled_child) in pooled.items():
+                if pooled_parent and pooled_child:
+                    child_rate, child_mean = pass_and_partial(pooled_child)
+                    parent_mean = pass_and_partial(pooled_parent)[1]
+                    outcome.scores_per_task[task_id] = pooled_child
+                    outcome.pass_rates_per_task[task_id] = child_rate
+                    outcome.partial_means_per_task[task_id] = child_mean
+                    outcome.rewards_per_task[task_id] = 1.0 if child_rate >= 0.5 else 0.0
+                    self._pooled_parent[task_id] = list(pooled_parent)    # R63: the verdicts read it
+                    if task_id in verdict:
+                        verdict[task_id] = canary_holds(child_mean, parent_mean, margin)
+        return [t for t in verdict if not verdict[t]]
+
+    def _parent_ksample_scores(self, task: str) -> tuple[list[float], str]:
+        """The parent's k sample scores for ``task`` and where they came from.
+
+        This iteration's pooled escalation resamples first (R63). Then the nearest ancestor:
+        per node its mini-eval jobs (a parent top-up is one), its own job, its stored evals.
+        A job with fewer than 2 samples of the task is skipped.
+        """
+        from .gate_units import ancestor_scores
+        pooled = (self.__dict__.get("_pooled_parent") or {}).get(task)
+        if pooled:
+            return list(pooled), "pooled with escalation resamples"
+
+        def jobs_of(node) -> list[str]:
+            jobs: list[str] = []
+            try:
+                rows = self.conn.execute(
+                    "SELECT mini_eval_job_path FROM iteration_outcomes "
+                    "WHERE node_id = ? AND mini_eval_job_path IS NOT NULL "
+                    "ORDER BY created_at DESC",
+                    (node.id,),
+                ).fetchall()
+                jobs.extend(str(row[0]) for row in rows if row[0])
+            except Exception:  # noqa: BLE001, S110 — a DB without the table has no jobs
+                pass
+            if getattr(node, "job_log_path", None):
+                jobs.append(str(node.job_log_path))
+            try:
+                rows = self.conn.execute(
+                    "SELECT job_log_path FROM node_evals "
+                    "WHERE node_id = ? AND job_log_path IS NOT NULL "
+                    "ORDER BY created_at DESC",
+                    (node.id,),
+                ).fetchall()
+                jobs.extend(str(row[0]) for row in rows if row[0])
+            except Exception:  # noqa: BLE001, S110 — a DB without the table has no jobs
+                pass
+            return jobs
+
+        return ancestor_scores(self.parent_node, lambda nid: tree.get_node(self.conn, nid),
+                               jobs_of, task, self._job_scores)
+
+    def _parent_ksample_pass_rate(self, task: str) -> tuple[float | None, float | None, str]:
+        """Nearest ancestor k-sample (pass rate, mean score, source) for ``task``."""
+        from .gate_units import pass_and_partial
+        scores, source = self._parent_ksample_scores(task)
+        if not scores:
+            return None, None, ""
+        rate, mean = pass_and_partial(scores)
+        return rate, mean, source
+
+    def _parent_sample_counts(self, task: str) -> tuple[int, int] | None:
+        """(passes, n) from the same ancestor job the parent k-rate uses."""
+        from .gate_units import PASS_ABOVE
+        scores, _source = self._parent_ksample_scores(task)
+        if not scores:
+            return None
+        return sum(1 for value in scores if value > PASS_ABOVE), len(scores)
+
+    # ── parent top-up (gate_basis: task_mean) ────────────────────────────────────────────
+
+    def _topup_targets(self) -> list[str]:
+        """Priority claims and pinned canaries that need a parent k-rate. The priority tasks are
+        the subset tasks matching ``pool._priority_substrings`` (as R70's active tasks are)."""
+        needles = pool._priority_substrings()
+        subset = [str(task) for task in (self.cfg.subset_tasks or [])]
+        priority = [task for task in subset if any(needle in task.lower() for needle in needles)]
+        canaries = [str(task) for task in (self.cfg.guard_canary_tasks or [])]
+        return list(dict.fromkeys(priority + canaries))
+
+    def _record_parent_failures(self, counts: dict[str, tuple[int, int]]) -> None:
+        """Make a measured, unsolved priority task claimable on the parent.
+
+        Canaries are not added. The subset_final job path stays put; only the
+        unsolved and partial lists grow.
+        """
+        if self.parent_node is None:
+            return
+        canaries = set(self.cfg.guard_canary_tasks or [])
+        ev = tree.node_search_eval(
+            self.conn, campaign=self.cfg.campaign, node_id=self.parent_node.id,
+        )
+        if ev is None:
+            return
+        unsolved = list(ev.unsolved_tasks)
+        partial = list(ev.partially_solved_tasks)
+        changed = False
+        for task, (passes, n) in counts.items():
+            if n <= 0 or passes >= n or task in canaries:
+                continue
+            if passes == 0:
+                if task not in unsolved:
+                    unsolved.append(task)
+                    changed = True
+            elif task not in partial:
+                partial.append(task)
+                changed = True
+        if not changed:
+            return
+        with tree.transaction(self.conn):
+            self.conn.execute(
+                "UPDATE node_evals SET unsolved_tasks_json = ?, "
+                "partially_solved_tasks_json = ? WHERE id = ?",
+                (json.dumps(unsolved), json.dumps(partial), ev.id),
+            )
+
+    def _ensure_parent_topup(self) -> None:
+        """Draw k samples on the parent commit where a parent k-rate is missing.
+
+        The job is stored on the parent node as a mini_eval node eval, where
+        ``_parent_ksample_scores`` finds it for the claimed-win gate and the canary
+        floor. A single draw is not a rate, and a missing rate is not treated as a win.
+        The parent commit is evaluated in a throwaway worktree (``_parent_eval_dir``).
+        """
+        from .gate_units import PASS_ABOVE
+        targets = self._topup_targets()
+        counts: dict[str, tuple[int, int]] = {}
+        missing: list[str] = []
+        for task in targets:
+            counted = self._parent_sample_counts(task)
+            if counted is not None and counted[1] >= 2:
+                counts[task] = counted
+            else:
+                missing.append(task)
+        if not missing:
+            parts = [
+                f"{task} {counts[task][0]}/{counts[task][1]}"
+                for task in targets if task in counts
+            ]
+            self.log.info(
+                "parent top-up: already stored %s on %s",
+                " ".join(parts), self.parent_node.id,
+            )
+            self._record_parent_failures(counts)
+            return
+        k = max(2, int(self.cfg.mini_eval_k_samples))
+        sha = self.parent_node.commit_sha or ""
+        if not sha:
+            raise RuntimeError("parent top-up: parent commit is empty")
+        self.log.info(
+            "parent top-up: measuring %s at k=%d on %s commit %s",
+            " ".join(missing), k, self.parent_node.id, sha[:12],
+        )
+        with self._parent_eval_dir(sha) as box:
+            result = self._run_mini_eval(
+                missing, iteration=0, _k_override=k, _job_suffix="_parent_topup", _cwd=box,
+            )
+        scores_of = self._job_scores(getattr(result, "job_dir", None))
+        parts: list[str] = []
+        rewards: dict[str, float] = {}
+        solved: list[str] = []
+        unsolved: list[str] = []
+        n_trials = 0
+        for task in missing:
+            scores = scores_of.get(task) or []
+            if len(scores) < k:
+                raise RuntimeError(
+                    f"parent top-up: {task} has {len(scores)} samples at {result.job_dir}"
+                )
+            passes, n = sum(1 for value in scores if value > PASS_ABOVE), len(scores)
+            counts[task] = (passes, n)
+            n_trials += n
+            rewards[task] = passes / n
+            parts.append(f"{task} {passes}/{n}")
+            (solved if passes == n else unsolved).append(task)
+        tree.upsert_node_eval(
+            self.conn,
+            campaign=self.cfg.campaign,
+            node_id=self.parent_node.id,
+            eval_kind="mini_eval",
+            subset_label=self.cfg.subset_label,
+            task_names=list(missing),
+            n_trials=n_trials,
+            n_errors=int(getattr(result, "n_errors", 0) or 0),
+            score=(sum(rewards.values()) / len(rewards)) if rewards else 0.0,
+            job_log_path=str(result.job_dir),
+            solved_tasks=solved,
+            unsolved_tasks=unsolved,
+            task_rewards=rewards,
+            source_pipeline_id=f"{self.pipeline_id}-parent-topup",
+            metadata={"basis": "parent_topup", "k": k, "commit": sha},
+        )
+        self.log.info(
+            "parent top-up: %s k=%d on %s commit %s job %s",
+            " ".join(parts), k, self.parent_node.id, sha[:12], result.job_dir,
+        )
+        self._record_parent_failures(counts)
+
+    def _infra_signals(self, job, tasks) -> dict[str, list[str]]:
+        """``<sample dir> <kind>`` for every sample dir of ``tasks`` under ``job`` that the
+        benchmark's ``classify_infra`` hook flags. A sample dir is named ``<task>`` or
+        ``<task>__<suffix>`` and sits at ``job/<sample>`` or ``job/<benchmark>/<sample>``; a
+        matching dir is not descended into, and nothing deeper is looked at. Display only:
+        never changes a score."""
+        out: dict[str, list[str]] = {str(t): [] for t in tasks}
+        seen: set[str] = set()
+
+        def match(folder: Path) -> bool:
+            base = folder.name.split("__", 1)[0]
+            if base not in out:
+                return False
+            if folder.name not in seen:
+                seen.add(folder.name)
+                kind = self.hooks.classify_infra(folder)
+                if kind:
+                    out[base].append(f"{folder.name} {kind}")
+            return True
+
+        def subdirs(folder: Path) -> list[Path]:
+            return sorted(p for p in folder.iterdir() if p.is_dir())
+
+        if not Path(job).is_dir():
+            return out
+        for first in subdirs(Path(job)):
+            if not match(first):
+                for second in subdirs(first):
+                    match(second)
+        return out
+
+    def _display_signals(self, job, task: str) -> list[str]:
+        """``<sample> <signal>`` for the display-only signals the benchmark puts on the
+        ``sample_scores(samples=True)`` rows of ``task`` in ``job`` (R69). Shown, never a verdict."""
+        try:
+            rows = self.hooks.sample_scores(job, samples=True) or {}
+        except Exception:  # noqa: BLE001 — display only
+            return []
+        return [f"{s.get('sample')} {sig}" for s in rows.get(str(task)) or [] if isinstance(s, dict)
+                for sig in s.get("signals") or []]
+
+    def _rerun_suspected_infra(self, job, tasks, *, parent_mean_of, iteration: int,
+                               suffix: str) -> tuple[dict[str, list[float]], list[str]]:
+        """R66: a task whose child samples are ALL 0.0 while the parent mean is at least
+        ``rerun_allzero_parent_min`` is suspected infra. Its samples are re-run ONCE (same k,
+        one job for all such tasks) and replaced when the re-run has a non-zero sample; an
+        all-zero re-run leaves the zeros standing. The benchmark's ``classify_infra`` hits go
+        to the gate record. Returns (task -> replacement scores, record lines)."""
+        from .gate_units import format_mean
+        threshold = self.cfg.rerun_allzero_parent_min
+        if not job or threshold is None:
+            return {}, []
+        job_scores = self._job_scores(job)
+        suspects: dict[str, tuple[list[float], float]] = {}
+        for task in dict.fromkeys(str(t) for t in tasks or []):
+            child = list(job_scores.get(task) or [])
+            if not child or any(v > 1e-9 for v in child):
+                continue
+            parent = parent_mean_of(task)
+            if parent is None or parent < float(threshold) - 1e-9:
+                continue
+            suspects[task] = (child, float(parent))
+        if not suspects:
+            return {}, []
+        try:
+            signals = self._infra_signals(job, suspects)
+        except Exception as exc:  # noqa: BLE001 — display only
+            self.log.warning("suspected infra: classify_infra scan failed: %s", exc)
+            signals = {}
+        k = max(len(child) for child, _p in suspects.values())
+        try:
+            rerun = self._run_mini_eval(list(suspects), iteration=iteration, _k_override=k,
+                                        _job_suffix=suffix)
+            rerun_scores = self._job_scores(getattr(rerun, "job_dir", None))
+            if getattr(rerun, "job_dir", None):
+                self.__dict__.setdefault("_gate_jobs", []).append(("child", str(rerun.job_dir)))
+        except Exception as exc:  # noqa: BLE001 — the zeros stand
+            self.log.warning("suspected infra re-run failed: %s", exc)
+            rerun_scores = {}
+        replaced: dict[str, list[float]] = {}
+        lines: list[str] = []
+        for task, (_child, parent) in suspects.items():
+            new = list(rerun_scores.get(task) or [])
+            if new and any(v > 1e-9 for v in new):
+                replaced[task] = new
+                result = format_mean(new)
+            else:
+                result = (format_mean(new) if new else "not measured") + "; zeros stand"
+            found = list(signals.get(task) or [])
+            line = (f"suspected infra: {task} all-zero vs parent {parent:.2f}; errors: {len(found)}; "
+                    f"re-run -> {result}")
+            shown = self._display_signals(job, task)
+            if shown:
+                line += f"; display-only signals: {', '.join(shown)}"
+            self.log.info("%s", line)
+            lines.append(line)
+            lines += [f"  {e}" for e in found[:10]] or ["  none found"]
+        return replaced, lines
+
+    def _claimed_escalation(self, outcome, skip: set[str]) -> dict[str, list[float]]:
+        """R63: the claimed tasks that decide the verdict, to escalate in the R58 batch: every
+        task carrying claim_rose and, when one does, every task that dropped beyond its
+        tolerance (unless R51 says even the best case cannot get it back within tolerance).
+        Without a claim_rose task the verdict cannot become keep, so nothing is drawn.
+        task -> parent scores."""
+        extra = self._canary_escalate_k()
+        if extra <= 0 or self._is_env_node():
+            return {}
+        from .gate_units import (
+            claim_rose,
+            claim_tolerance,
+            escalation_unreachable,
+            pass_and_partial,
+        )
+        mode = self._gate_tolerance()
+        rose, dropped = {}, {}
+        for task in self.claimed_tasks or []:
+            if task in skip:
+                continue
+            mean = (outcome.partial_means_per_task or {}).get(task)
+            if mean is None:
+                mean = (outcome.pass_rates_per_task or {}).get(task)
+            parent = self._parent_ksample_scores(task)[0]
+            if mean is None or not parent:
+                continue
+            pmean = pass_and_partial(parent)[1]
+            if claim_rose(mean, pmean):
+                rose[task] = parent
+            elif mean < pmean - claim_tolerance(parent, mode) - 1e-9:
+                child = list((outcome.scores_per_task or {}).get(task) or []) or [mean]
+                note = escalation_unreachable(child, parent, claim_tolerance(parent, mode),
+                                              extra, parent_redrawn=len(parent) < 6)
+                if note:
+                    self.log.info("claimed %s %s", task, note)
+                    outcome.escalation_notes[task] = note
+                    continue
+                dropped[task] = parent
+        if not rose:
+            # With no claim_rose on the raw samples the verdict is "no claim_rose" whatever the
+            # drops do, so they are not drawn; recorded per task.
+            for task in dropped:
+                self.log.info("claimed %s escalation skipped: no claim_rose", task)
+                outcome.escalation_notes[task] = "escalation skipped: no claim_rose"
+            return {}
+        self.log.info("claimed escalation: claim_rose %s, dropped %s", " ".join(rose) or "-",
+                      " ".join(dropped) or "-")
+        return {**rose, **dropped}
+
+    def _parent_eval_dir(self, sha: str):
+        """R58: a throwaway eval dir whose ``monet_code`` is a detached git worktree at ``sha``,
+        so a parent-commit eval runs beside a child-commit eval of the pipeline worktree."""
+        import uuid
+
+        @contextmanager
+        def ctx():
+            monet = Path(self.worktree.monet_dir)
+            base = Path(self.worktree.eval_dir)
+            box = base.parent / f"{base.name}__parent_{sha[:8]}_{uuid.uuid4().hex[:8]}"
+            box.mkdir(parents=True)
+            added = subprocess.run(["git", "-C", str(monet), "worktree", "add", "--detach",
+                                    str(box / "monet_code"), sha], capture_output=True, text=True,
+                                   check=False)
+            if added.returncode != 0:
+                shutil.rmtree(box, ignore_errors=True)
+                raise RuntimeError((added.stderr or "git worktree add failed").strip())
+            try:
+                yield box
+            finally:
+                subprocess.run(["git", "-C", str(monet), "worktree", "remove", "--force",
+                                str(box / "monet_code")], capture_output=True, text=True, check=False)
+                shutil.rmtree(box, ignore_errors=True)
+                subprocess.run(["git", "-C", str(monet), "worktree", "prune"], capture_output=True,
+                               check=False)
+        return ctx()
+
+    def _escalate_tripped_canaries(
+        self, parent_scores_of: dict[str, list[float]], iteration: int, node_job,
+    ) -> dict[str, tuple[list[float], list[float]]]:
+        """R58: the escalation of every tripped task as ONE batch: a child-commit eval of all
+        the tasks (x canary_escalate_k) and a parent-commit eval of those whose parent has < 6
+        samples (x canary_escalate_k), started together and both awaited. Returns
+        task -> pooled (parent, node) scores."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        from .gate_units import format_mean
+        extra = self._canary_escalate_k()
+        tasks = list(parent_scores_of)
+        parent_sha = self.parent_node.commit_sha if self.parent_node else None
+        parent_tasks = [t for t in tasks if len(parent_scores_of[t]) < 6] if parent_sha else []
+        suffix = "_canary_" + "_".join(tasks)
+
+        def child():
+            return self._run_mini_eval(tasks, iteration=iteration, _k_override=extra, _job_suffix=suffix)
+
+        def parent():
+            with self._parent_eval_dir(parent_sha) as box:
+                return self._run_mini_eval(parent_tasks, iteration=iteration, _k_override=extra,
+                                           _job_suffix=suffix + "_parent", _cwd=box)
+
+        self.log.info("canary escalation batch: child %s x%d, parent %s x%d (%d samples, concurrent)",
+                      " ".join(tasks), extra, " ".join(parent_tasks) or "-", extra,
+                      extra * (len(tasks) + len(parent_tasks)))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fc = pool.submit(child)
+            fp = pool.submit(parent) if parent_tasks else None
+            drawn = fc.result()
+            parent_drawn = fp.result() if fp is not None else None
+        gate_jobs = self.__dict__.setdefault("_gate_jobs", [])                # R61
+        if getattr(drawn, "job_dir", None):
+            gate_jobs.append(("child", str(drawn.job_dir)))
+        if getattr(parent_drawn, "job_dir", None):
+            gate_jobs.append(("parent", str(parent_drawn.job_dir)))
+        node_scores_of = self._job_scores(node_job)
+        drawn_scores = self._job_scores(getattr(drawn, "job_dir", None))
+        parent_drawn_scores = (self._job_scores(getattr(parent_drawn, "job_dir", None))
+                               if parent_drawn is not None else {})
+        out = {}
+        for task in tasks:
+            node_scores = list(node_scores_of.get(task) or []) + list(drawn_scores.get(task) or [])
+            pooled_parent = list(parent_scores_of[task])
+            if task in parent_tasks:
+                pooled_parent += list(parent_drawn_scores.get(task) or [])
+            self.log.info("canary escalation: %s parent %s node %s",
+                          task, format_mean(pooled_parent), format_mean(node_scores))
+            out[task] = (pooled_parent, node_scores)
+        return out
+
+    def _write_stage(self, name: str, body: str) -> None:
+        """One stage artifact under this pipeline's directory in the run dir."""
+        text = body if body.endswith("\n") else body + "\n"
+        (self.pipeline_log_dir / name).write_text(text)
+
+    def _write_gate_report(self, i: int, outcome, canary) -> None:
+        """``iter_<i>_gate.txt``: per task, the child and parent mean (pass count in
+        parentheses), the escalation notes (R51/R63) and the R66 re-run lines. Never stops the
+        gate."""
+        from .gate_units import format_mean, format_rate
+        try:
+            lines = [
+                f"mini_eval_job: {outcome.mini_eval_job_dir}",
+                f"canary_passed: {outcome.canary_passed}",
+                "metric: per-task mean score (R29); pass count in parentheses, reporting only",
+            ]
+            tasks = list(dict.fromkeys(list(self.claimed_tasks) + list(canary or [])))
+            rates = outcome.pass_rates_per_task or {}
+            for task in tasks:
+                child = rates.get(task)
+                child_mean = (outcome.partial_means_per_task or {}).get(task)
+                try:
+                    parent, parent_mean, source = self._parent_ksample_pass_rate(task)
+                    parent_scores = self._parent_ksample_scores(task)[0]
+                except Exception as exc:  # noqa: BLE001 — the report must still land
+                    parent, parent_mean, source = None, None, f"error {exc}"
+                    parent_scores = []
+                if task in self.claimed_tasks and task in (canary or []):
+                    role = "claimed+canary"
+                elif task in self.claimed_tasks:
+                    role = "claimed"
+                elif task in self._unclaimed_active():
+                    role = "active-unclaimed"                             # R70
+                else:
+                    role = "canary"
+                note = (outcome.escalation_notes or {}).get(task)
+                if note:
+                    lines.append(f"{task} {note}")                        # R51
+                raw = (outcome.escalation_raw or {}).get(task)
+                if raw:                                                   # R63: raw before pooled
+                    lines.append(f"{task} escalated: raw child {format_mean(raw[0])} "
+                                 f"parent {format_mean(raw[1])}")
+                lines.append(
+                    f"{task} role={role} child {format_mean((outcome.scores_per_task or {}).get(task))} "
+                    f"parent {format_mean(parent_scores)} "
+                    f"child_mean={format_rate(child_mean)} parent_mean={format_rate(parent_mean)} "
+                    f"child_rate={format_rate(child)} parent_k_rate={format_rate(parent)} "
+                    f"source={source}"
+                )
+            # R61: the extra child / parent jobs the gate pooled (R58 escalation, R66 re-run),
+            # what gate_recompute reads back.
+            lines += [f"job {side} {path}" for side, path in self.__dict__.get("_gate_jobs") or []]
+            lines += self._suspicious_zero_lines(outcome.mini_eval_job_dir, tasks)   # R62
+            lines += list(self.__dict__.get("_suspect_lines") or [])          # R66
+            self._write_stage(f"iter_{i}_gate.txt", "\n".join(lines))
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("gate record not written: %s", exc)
+
+    #: R62: a 0.0 sample of a task whose parent mean is at least this is listed.
+    SUSPICIOUS_PARENT_MEAN = 0.8
+
+    def _suspicious_zero_lines(self, job, tasks) -> list[str]:
+        """R62: the suspicious-zeros table of the mini-eval job: every 0.0 sample of ``tasks``
+        whose parent mean is >= 0.8, with the benchmark's ``classify_infra`` verdict for its
+        sample dir (``_infra_signals``), else "unexplained zero". The rows are kept for
+        TASKS.json. Report only: never stops the gate record, never changes a score."""
+        from .gate_units import pass_and_partial
+        self._zero_rows = []
+        if not job:
+            return []
+        try:
+            samples = self.hooks.sample_scores(job, samples=True) or {}
+            rows = []
+            for task in dict.fromkeys(str(t) for t in tasks or []):
+                zeros = [s for s in samples.get(task) or [] if isinstance(s, dict) and not s.get("void")
+                         and s.get("score") is not None and float(s["score"]) <= 1e-9]
+                if not zeros:
+                    continue
+                parent = self._parent_ksample_scores(task)[0]
+                parent_mean = pass_and_partial(parent)[1] if parent else None
+                if parent_mean is None or parent_mean < self.SUSPICIOUS_PARENT_MEAN:
+                    continue
+                kinds = {}
+                for entry in self._infra_signals(job, [task]).get(task) or []:
+                    name, _, kind = entry.partition(" ")
+                    kinds[name] = kind
+                for s in zeros:
+                    sample = str(s.get("sample") or "?")
+                    kind = kinds.get(sample)
+                    signals = [str(x) for x in s.get("signals") or []]          # display only
+                    rows.append({"task": task, "sample": sample, "parent_mean": round(float(parent_mean), 3),
+                                 "verdict": f"infra: {kind}" if kind else "unexplained zero",
+                                 **({"signals": signals} if signals else {})})
+            self._zero_rows = rows
+            if not rows:
+                out = ["suspicious zeros: none"]
+            else:
+                out = [(f"suspicious zeros: {len(rows)} (0.0 on a task with parent mean >= "
+                        f"{self.SUSPICIOUS_PARENT_MEAN})")]
+                out += [f"zero {r['sample']} parent_mean={r['parent_mean']:.2f} -> {r['verdict']}"
+                        + "".join(f" [{k} (display only)]" for k in r.get("signals") or [])
+                        for r in rows]
+        except Exception as exc:  # noqa: BLE001 — report only
+            out = [f"suspicious zeros: not computed ({type(exc).__name__}: {exc})"]
+        for line in out:
+            self.log.info("[gate] %s", line)
+        return out
 
     def _qd_accept_as_specialist(self, outcome: "IterationOutcome") -> bool:
         """QD (DARWINX_GATE_QD_ARCHIVE): keep a variant that CRACKS a claimed task the
@@ -3057,17 +4969,49 @@ class SelfEvolvePipeline:
         input_logs = self._iteration_input_logs(i)
 
         # ─── Step 1: Analyze (read-only) ────────────────────────────
+        if self._lineage_files_on():
+            # Per-iteration lineage-file state (R25/R27); the SEEN queue spans the pipeline.
+            self._seen_tamper = False
+            self._seen_gaps = []
+        if self._heldout_check_on() and self._stop_for_heldout(i, outcome):
+            return outcome
+        if self.cfg.proposer_sandbox:
+            self._pre_iter_sha = pre_iter_sha                         # _rollback_proposer_tree
+            self._lineage_tamper = set()                              # _restore_lineage_files
+            if self._stop_for_missing_instruction(i, outcome):
+                return outcome
+        if self.cfg.near_miss_repair and i == 1:
+            self._setup_repair_child()                               # R52: before analyze
+        if self.cfg.lineage_history:
+            self._compute_lineage_history(i)                          # R44: before analyze
+        if self._hook_on("edit_lint"):
+            self._inherited_lint = self._inherited_lint_hits()       # R40: before analyze
         analyze_prompt = self._render_analyze_prompt(i, input_logs)
+        if self.cfg.teacher_corpus and self._stop_for_teacher_block(i, outcome):
+            return outcome
         self._save_prompt(i, "analyze", analyze_prompt)
-        analyze = meta_agent.run(
-            analyze_prompt,
-            workspace=self.worktree.eval_dir,
-            log_path=self.cursor_log_dir / f"iter_{i}_analyze.log",
-            model=self.cfg.meta_model,
-            plan_mode=True,
-            timeout_s=self.cfg.analyze_timeout_s,
-            reasoning_effort=self.cfg.meta_effort,
-        )
+        if self.cfg.proposer_sandbox:
+            analyze, breach = self._run_proposer(
+                i, "analyze", analyze_prompt,
+                plan_mode=True, timeout_s=self.cfg.analyze_timeout_s,
+                log_name=f"iter_{i}_analyze.log",
+            )
+        else:
+            analyze = meta_agent.run(
+                analyze_prompt,
+                workspace=self.worktree.eval_dir,
+                log_path=self.cursor_log_dir / f"iter_{i}_analyze.log",
+                model=self.cfg.meta_model,
+                plan_mode=True,
+                timeout_s=self.cfg.analyze_timeout_s,
+                reasoning_effort=self.cfg.meta_effort,
+            )
+        if self._trace_stats_on():
+            self._write_trace_stats(i, analyze_prompt, analyze)
+        if self._lineage_files_on():
+            self._note_seen_prompt()
+        if self.cfg.proposer_sandbox and self._stop_for_sandbox(i, outcome, breach):
+            return outcome
         if analyze.error:
             self._effort_append(
                 f"### Iteration {i}\n\n**analyze failed**: {analyze.error}\n"
@@ -3085,6 +5029,8 @@ class SelfEvolvePipeline:
             self._persist_iteration_outcome(
                 outcome, stage="analyze", outcome_name="analyze_failed",
             )
+            return outcome
+        if self._trace_stats_on() and self._stop_for_trace_stats(i, outcome):
             return outcome
 
         plan_path = self.prompts_dir_path / f"iter_{i}_plan.md"
@@ -3128,53 +5074,113 @@ class SelfEvolvePipeline:
         implement_prompt = self._render_implement_prompt(i, plan_path, plan_text)
         self._save_prompt(i, "implement", implement_prompt)
         implement_log_path = self.cursor_log_dir / f"iter_{i}_implement.log"
-        implement = meta_agent.run(
-            implement_prompt,
-            workspace=self.worktree.eval_dir,
-            log_path=implement_log_path,
-            model=self.cfg.meta_model,
-            plan_mode=False,
-            timeout_s=self.cfg.implement_timeout_s,
-            reasoning_effort=self.cfg.meta_effort,
-        )
+        if self.cfg.proposer_sandbox:
+            implement, breach = self._run_proposer(
+                i, "implement", implement_prompt,
+                plan_mode=False, timeout_s=self.cfg.implement_timeout_s,
+                log_name=implement_log_path.name,
+            )
+            if implement is not None:
+                self._record_implement_output(i, implement, retry=False)
+            if self._stop_for_sandbox(i, outcome, breach):
+                return outcome
+        else:
+            implement = meta_agent.run(
+                implement_prompt,
+                workspace=self.worktree.eval_dir,
+                log_path=implement_log_path,
+                model=self.cfg.meta_model,
+                plan_mode=False,
+                timeout_s=self.cfg.implement_timeout_s,
+                reasoning_effort=self.cfg.meta_effort,
+            )
         if implement.error:
             self._effort_append(
                 f"### Iteration {i}\n\n**implement failed**: {implement.error}\n"
             )
             outcome.reason = f"implement failed: {implement.error}"
+            if self.cfg.gate_basis == "task_mean":
+                self._write_files_written(i, pre_iter_sha)
             self._persist_iteration_outcome(
                 outcome, stage="implement", outcome_name="implement_failed",
             )
             return outcome
+        if self._hook_on("related_apps"):
+            gap = [] if self.__dict__.get("_skill_implement_sent_back") or self._is_lane_node() \
+                else self._skill_coverage_gap()
+            if gap:                                     # R10: one send-back (related_apps hook only)
+                self._skill_implement_sent_back = True
+                note = self._format_missing_skills(gap)
+                self.log.info("skill coverage send-back once: %s", note.replace("\n", " | "))
+                retry_prompt = implement_prompt + "\n\n" + note
+                self._save_prompt(i, "implement_retry", retry_prompt)
+                if self.cfg.proposer_sandbox:
+                    implement, breach = self._run_proposer(
+                        i, "implement_retry", retry_prompt,
+                        plan_mode=False, timeout_s=self.cfg.implement_timeout_s,
+                        log_name=f"iter_{i}_implement_retry.log",
+                    )
+                    if implement is not None:
+                        self._record_implement_output(i, implement, retry=True)
+                    if self._stop_for_sandbox(i, outcome, breach):
+                        return outcome
+                else:
+                    implement = meta_agent.run(
+                        retry_prompt,
+                        workspace=self.worktree.eval_dir,
+                        log_path=self.cursor_log_dir / f"iter_{i}_implement_retry.log",
+                        model=self.cfg.meta_model,
+                        plan_mode=False,
+                        timeout_s=self.cfg.implement_timeout_s,
+                        reasoning_effort=self.cfg.meta_effort,
+                    )
+                if implement.error:
+                    self._effort_append(f"### Iteration {i}\n\n**implement failed**: {implement.error}\n")
+                    outcome.reason = f"implement failed: {implement.error}"
+                    if self.cfg.gate_basis == "task_mean":
+                        self._write_files_written(i, pre_iter_sha)
+                    self._persist_iteration_outcome(outcome, stage="implement", outcome_name="implement_failed")
+                    return outcome
 
         # ─── Step 3: Review + test + commit ─────────────────────────
         self._persist_iteration_outcome(outcome, stage="review", outcome_name="running")
-        review_prompt = self._render_review_prompt(i, pre_iter_sha)
-        self._save_prompt(i, "review", review_prompt)
-        review_started = time.monotonic()
-        review = meta_agent.run(
-            review_prompt,
-            workspace=self.worktree.eval_dir,
-            log_path=self.cursor_log_dir / f"iter_{i}_review.log",
-            model=self.cfg.meta_model,
-            plan_mode=False,
-            timeout_s=self.cfg.review_timeout_s,
-            reasoning_effort=self.cfg.meta_effort,
-        )
-        outcome.review_duration_ms = int((time.monotonic() - review_started) * 1000)
-        outcome.review_error = review.error
-        if review.error:
-            self.log.warning("review reported error: %s (continuing)", review.error)
-        self.log.info(
-            "review finished in %.1fs (timeout=%s, error=%s)",
-            outcome.review_duration_ms / 1000,
-            outcome.review_timed_out,
-            review.error or "none",
-        )
+        if self.cfg.proposer_sandbox:
+            if self._sandboxed_review(i, outcome, pre_iter_sha):
+                return outcome
+        else:
+            review_prompt = self._render_review_prompt(i, pre_iter_sha)
+            self._save_prompt(i, "review", review_prompt)
+            review_started = time.monotonic()
+            review = meta_agent.run(
+                review_prompt,
+                workspace=self.worktree.eval_dir,
+                log_path=self.cursor_log_dir / f"iter_{i}_review.log",
+                model=self.cfg.meta_model,
+                plan_mode=False,
+                timeout_s=self.cfg.review_timeout_s,
+                reasoning_effort=self.cfg.meta_effort,
+            )
+            outcome.review_duration_ms = int((time.monotonic() - review_started) * 1000)
+            outcome.review_error = review.error
+            if review.error:
+                self.log.warning("review reported error: %s (continuing)", review.error)
+            self.log.info(
+                "review finished in %.1fs (timeout=%s, error=%s)",
+                outcome.review_duration_ms / 1000,
+                outcome.review_timed_out,
+                review.error or "none",
+            )
 
         # Did the agent commit anything?
+        if self.cfg.lineage_history and not self._is_lane_node():
+            self._write_skill_disclosure(pre_iter_sha)                # PROVENANCE.json sidecars
+        if self._lineage_files_on():
+            if worktree.commits_since(self.worktree.monet_dir, pre_iter_sha):
+                self._write_seen(pre_iter_sha)                        # R25: commits SEEN/HELDOUT
         new_shas = worktree.commits_since(self.worktree.monet_dir, pre_iter_sha)
         outcome.committed_shas = new_shas
+        if self.cfg.gate_basis == "task_mean":
+            self._write_files_written(i, pre_iter_sha)
         if not new_shas:
             self._effort_append(
                 f"### Iteration {i}\n\n"
@@ -3193,12 +5199,21 @@ class SelfEvolvePipeline:
         diff_text: str | None = None
         if self.cfg.guard_enabled:
             diff_text = worktree.diff_against(self.worktree.monet_dir, pre_iter_sha)
+            if self._lineage_files_on():
+                # R37(5): SEEN.json, HELDOUT.json and PROVENANCE sidecars are the pipeline's
+                # (task ids are their content); the diff scans and scope checks skip them.
+                from .lineage_files import drop_files
+                _lf = self._lineage_files()
+                diff_text = drop_files(diff_text, lambda path: not _lf.is_bookkeeping(path))
             test_outputs = self._read_test_outputs(input_logs)
             violations = generalization.scan_diff(
                 diff_text,
                 claimed_tasks=self.claimed_tasks,
                 test_outputs=test_outputs,
+                task_id_match=self.cfg.task_id_match,
             )
+            if self._is_lane_node():
+                violations = violations + self._lane_scope_violations(diff_text or "")
             # Additive-scope constraint: reject destructive (non-additive) diffs
             # that rewrite the shared core, so the iteration reverts and the next
             # one is steered toward additive, isolated changes (see
@@ -3225,7 +5240,19 @@ class SelfEvolvePipeline:
                     violations = violations + [f"anti-cheat: {c}" for c in cheat]
             except Exception:  # noqa: BLE001
                 pass
+            # Benchmark edit lint (R17/R39): joins Layer 2 only when the hook returns findings.
+            if self._hook_on("edit_lint"):
+                lint = self._record_edit_lint(i, diff_text, self._hook_edit_lint(diff_text))
+                if lint:
+                    violations = violations + lint
+            if self._lineage_files_on():
+                seen_reasons, seen_details = self._seen_lint()
+                violations = violations + seen_reasons
+                for line in seen_details:
+                    self.log.info("lineage files: %s", line)
             outcome.guard_violations = violations
+            if self.cfg.gate_basis == "task_mean":
+                self._write_layer2_report(i, violations)
             if violations:
                 self.guard_violated_ever = True
                 worktree.reset_to(self.worktree.monet_dir, pre_iter_sha)
@@ -3245,6 +5272,10 @@ class SelfEvolvePipeline:
                     outcome, stage="guard", outcome_name="reverted_layer2",
                     reverted_shas=new_shas,
                 )
+                if self.cfg.lineage_history:
+                    self._stamp_campaign_record()
+                if self._hook_on("after_eval"):
+                    self._after_eval("adjudicated")
                 return outcome
 
         # ─── Mini-eval (Layer 3 canary) ────────────────────────────
@@ -3259,6 +5290,8 @@ class SelfEvolvePipeline:
             with self._heartbeat_during_eval(f"iteration {i} mini-eval"):
                 mini = self._run_mini_eval_screened(mini_tasks, iteration=i)
             outcome.mini_eval_job_dir = self._archive_mini_eval_result(mini.job_dir, i)
+            if self._hook_on("after_eval"):
+                self._after_eval("mini_eval", outcome.mini_eval_job_dir, canary_tasks=list(canary))
             outcome.mini_eval_score = mini.score
             outcome.mini_eval_n_trials = mini.n_trials
             outcome.mini_eval_n_errors = mini.n_errors
@@ -3291,6 +5324,8 @@ class SelfEvolvePipeline:
         outcome.pass_rates_per_task = dict(
             getattr(mini, "task_pass_rates", None) or mini.task_rewards
         )
+        if self.cfg.gate_basis == "task_mean":
+            self._attach_task_mean_scores(outcome, mini)
 
         # Sticky canary: any parent-solved-not-claimed task that mini-eval
         # showed broken in this iteration becomes a canary for every
@@ -3313,7 +5348,11 @@ class SelfEvolvePipeline:
         # margin is the FALLBACK noise-floor only — the reasoned GATE judges
         # regression from the fractional rates + sample counts + context. Legacy
         # binary path (gate off) keeps the strict rpt<1.0 behavior.
-        if _fractional_gate_on():
+        if self.cfg.gate_basis == "task_mean":
+            # R29: a canary fails when its child mean falls below the parent's k-sample
+            # mean minus the margin (with R66 re-runs, R51/R58/R63 escalation inside).
+            outcome.failed_canary_tasks = self._task_mean_failed_canaries(outcome, canary, i)
+        elif _fractional_gate_on():
             prt = outcome.pass_rates_per_task
             _floor = 1.0 - _regression_margin()
             outcome.failed_canary_tasks = [
@@ -3330,9 +5369,24 @@ class SelfEvolvePipeline:
         self._record_guard_veto(outcome.failed_canary_tasks)
         outcome.canary_passed = canary_passed
         outcome.mini_eval_net_gain = self._mini_eval_net_gain(outcome)
+        if self.cfg.gate_basis == "task_mean":
+            self._write_gate_report(i, outcome, canary)
+        if self.cfg.lineage_history:
+            self._write_tasks_report()                                  # R44 B
         resolver_stats = self._resolver_mini_eval_stats(outcome)
 
         _gate_rejects = self.cfg.guard_enabled and not self._mini_eval_accepts(outcome)
+        if self.cfg.env_rate and _gate_rejects and self.__dict__.get("_env_gate_error"):
+            # Env node whose repro could not run: keep the commit, leave the node unevaluated.
+            self._gate_error = self._env_gate_error
+            self._gate_error_shas = list(new_shas)
+            outcome.reverted = False
+            outcome.reason = self._env_gate_error
+            self.log.info("%s; commit preserved %s", outcome.reason, new_shas[:1])
+            self._persist_iteration_outcome(
+                outcome, stage="mini_eval", outcome_name="gate_error", reverted_shas=[],
+            )
+            return outcome
         if _gate_rejects and not self._qd_accept_as_specialist(outcome):
             worktree.reset_to(self.worktree.monet_dir, pre_iter_sha)
             outcome.reverted = True
@@ -3492,6 +5546,21 @@ class SelfEvolvePipeline:
         # beyond the legacy 3 guards (~3.5% coverage of the ~84 non-claimed
         # tasks, far too thin to catch broad/partial regressions). The picker is
         # already domain-stratified for k>1.
+        if self.cfg.guard_canary_tasks:
+            pinned = [
+                task for task in (self.cfg.guard_canary_tasks or [])
+                if task and task not in set(self.claimed_tasks)
+            ]
+            if pinned:
+                # guard_canary_tasks: a fixed canary panel (claimed tasks left out), capped at the
+                # guard count. R70 (claim_active_failing_only) adds the unclaimed active tasks to it.
+                eff_k = _guard_count(default=self.cfg.guard_canary_count)
+                chosen = pinned[:eff_k] if eff_k else []
+                self.log.info("guard canaries pinned: %s", chosen)
+                unclaimed = [t for t in self._unclaimed_active() if t not in chosen]
+                if unclaimed:                 # R70: gated as canary rows (the canary floor)
+                    self.log.info("active tasks not claimed (no-drop rows): %s", unclaimed)
+                return chosen + unclaimed
         eff_k = _guard_count(default=self.cfg.guard_canary_count)
         # Hybrid guard selection: target the claimed cluster's siblings (most
         # collateral-likely) + domain-spread; broaden to pure spread when the
@@ -3877,15 +5946,25 @@ class SelfEvolvePipeline:
         )
         self._save_prompt(0, "select", prompt)
 
-        result = meta_agent.run(
-            prompt,
-            workspace=self.worktree.eval_dir,
-            log_path=self.cursor_log_dir / "select.log",
-            model=self.cfg.meta_model,
-            plan_mode=True,                    # read-only; orchestrator does the reset
-            timeout_s=self.cfg.picker_timeout_s,
-            reasoning_effort=self.cfg.meta_effort,
-        )
+        if self.cfg.proposer_sandbox:
+            # The select stage runs in its own sandbox like analyze / implement (osworld-v2).
+            result, breach = self._run_proposer(
+                0, "select", prompt, plan_mode=True,
+                timeout_s=self.cfg.picker_timeout_s, log_name="select.log",
+            )
+            if breach:
+                self.log.error("select sandbox %s", breach)
+                return None
+        else:
+            result = meta_agent.run(
+                prompt,
+                workspace=self.worktree.eval_dir,
+                log_path=self.cursor_log_dir / "select.log",
+                model=self.cfg.meta_model,
+                plan_mode=True,                    # read-only; orchestrator does the reset
+                timeout_s=self.cfg.picker_timeout_s,
+                reasoning_effort=self.cfg.meta_effort,
+            )
         if result.error:
             self.log.warning("phase4: cursor-agent failed: %s", result.error)
             return None
@@ -4188,6 +6267,9 @@ class SelfEvolvePipeline:
         """
         if getattr(self, "_consolidate_node", None) is not None:
             return self._consolidate_node
+        if getattr(self, "cfg", None) is not None and self._is_lane_node():   # lanes: never
+            self._consolidate_node = False
+            return False
         decided = False
         try:
             if _consolidate_enabled():
@@ -4275,6 +6357,9 @@ class SelfEvolvePipeline:
         """
         if self._prune_node is not None:
             return self._prune_node
+        if getattr(self, "cfg", None) is not None and self._is_lane_node():   # lanes: never
+            self._prune_node = False
+            return False
         decided = False
         try:
             # A *scheduled* compaction outranks a prune draw. Without this the
@@ -4340,6 +6425,10 @@ class SelfEvolvePipeline:
                     break
                 root = nxt
             root_sha = root.commit_sha if root else None
+            if self.cfg.lineage_root_commit:
+                # R55: the configured lineage root, like the lineage history, so a sub-run rooted
+                # at a kept node K still sees everything evolution added since the root.
+                root_sha = self._lineage_root_commit() or None
             if not root_sha or root_sha == self.parent_node.commit_sha:
                 return ""
 
@@ -4413,6 +6502,1707 @@ class SelfEvolvePipeline:
             self.log.warning("prune dossier failed (ignored): %s", exc)
             return ""
 
+    # ── Lineage: SEEN/HELDOUT bookkeeping (R25, R27, R46), lineage history (R44, R49, R59, R68),
+    # near-miss repair (R52, R71) and the configured lineage root (R50, R55) ──────────────────
+    # Every method below is reached only when its PipelineConfig field is set:
+    # lineage_history, lineage_heldout_tasks / lineage_heldout_append, near_miss_repair,
+    # lineage_root_commit. With all of them unset, _run_iteration, _finalize and the prompt
+    # builders run MAIN's code and nothing here is called.
+
+    def _lineage_files_on(self) -> bool:
+        """SEEN.json / HELDOUT.json bookkeeping: on with the lineage history or a held-out set
+        to freeze or append to. Writes and commits files in the evolvee, so never by default."""
+        return bool(self.cfg.lineage_history or self.cfg.lineage_heldout_tasks
+                    or self.cfg.lineage_heldout_append)
+
+    def _heldout_check_on(self) -> bool:
+        """R27/R46 held-out preflight (reads HELDOUT.json at HEAD before the analyze stage)."""
+        return bool(self.cfg.lineage_heldout_tasks or self.cfg.lineage_heldout_append)
+
+    def _base_task(self, task) -> str:
+        """The task a sample or variant id belongs to (``hooks.base_task_id``; identity by default)."""
+        try:
+            return str(self.hooks.base_task_id(str(task)))
+        except Exception:  # noqa: BLE001 — a hook must never break the bookkeeping
+            return str(task)
+
+    def _skill_root(self) -> str:
+        """The evolvee directory that holds its skills and the lineage files: the first configured
+        skill-path marker that names a relative directory (``skill_path_markers``, e.g.
+        ``memory/``), else "" (the checkout root)."""
+        from .lineage_files import skill_root
+        return skill_root()
+
+    def _skill_pathspec(self) -> str:
+        """git pathspec of the evolvee's skill files (the lineage-history and repair diffs)."""
+        root = self._skill_root()
+        return f"{root}/*/SKILL.md" if root else "*SKILL.md"
+
+    def _lineage_files(self):
+        from .lineage_files import LineageFiles
+        return LineageFiles(self._skill_root(), base_task=self._base_task)
+
+    def _results_root(self) -> Path:
+        """The root the lineage readers scan (``lineage_history.state_dbs``, ``*heldout*`` runs)
+        and under which ``lineage_<root12>/TASKS.json`` is written: ``lineage_results_root`` when
+        set (the shared results root holding every campaign's run dir), else this run's own
+        ``reports_root`` (nothing outside it is read or written)."""
+        if self.cfg.lineage_results_root:
+            return Path(self.cfg.lineage_results_root)
+        return Path(self.cfg.reports_root)
+
+    def _lineage_repos(self) -> list[str]:
+        """The evolvee worktree and its origin (rejected nodes' commits may live only there)."""
+        monet = str(self.worktree.monet_dir)
+        origin = subprocess.run(["git", "-C", monet, "remote", "get-url", "origin"],
+                                capture_output=True, text=True, check=False).stdout.strip()
+        return [monet, origin]
+
+    def _lineage_root_commit(self) -> str:
+        """The lineage root commit: ``lineage_root_commit`` when set (R50: a campaign rooted at a
+        kept node K of an older lineage still belongs to that lineage), else the commit at the
+        root of this campaign's tree."""
+        configured = str(self.cfg.lineage_root_commit or "").strip()
+        if configured:
+            return configured
+        root = self.parent_node
+        seen: set[str] = set()
+        while root is not None and getattr(root, "parent_id", None) and root.id not in seen:
+            seen.add(root.id)
+            parent = tree.get_node(self.conn, root.parent_id)
+            if parent is None:
+                break
+            root = parent
+        return str(getattr(root, "commit_sha", "") or "")
+
+    def _note_seen_prompt(self) -> None:
+        """Queue a SEEN entry for every included trace, teacher and self-contrast trace of this
+        analyze prompt, every repair trace and every lineage-history gate row. Kept for the whole
+        pipeline: a rejected iteration's prompt was still seen by the lineage that continues."""
+        lf = self._lineage_files()
+        pending = self.__dict__.get("_seen_pending")
+        if pending is None:
+            pending = []
+            self._seen_pending = pending
+        node = getattr(getattr(self, "child_node", None), "id", None)
+        pipeline_id = getattr(self, "pipeline_id", None)
+        pending.extend(lf.prompt_entries(
+            list(self.__dict__.get("_failing_pieces") or []),
+            list(self.__dict__.get("_skill_teacher_files") or []),
+            node=node, pipeline=pipeline_id,
+            self_contrast=list(self.__dict__.get("_self_contrast_pieces") or []),
+        ))
+        for piece in self.__dict__.get("_repair_pieces") or []:          # R52
+            row = lf.entry("repair_trace", node=node, pipeline=pipeline_id, trace_path=piece.get("traj"))
+            pending.append((self._base_task(piece["task"]), row))
+        # R44: gate rows of the lineage history name tasks the lineage already worked on.
+        # Held-out tables are numbers only and get no entry (an entry would make the held-out
+        # set "seen" and refuse its evaluation).
+        pending.extend(lf.prior_attempt_entries(
+            list(self.__dict__.get("_lineage_history_attempts") or []), node=node, pipeline=pipeline_id))
+
+    def _note_sandbox_exposure(self, sandbox: Path) -> None:
+        """Queue a SEEN entry for every task whose trace or instruction a stage sandbox holds."""
+        rows = self._lineage_files().sandbox_entries(
+            sandbox, claimed=list(self.claimed_tasks or []),
+            node=getattr(getattr(self, "child_node", None), "id", None),
+            pipeline=getattr(self, "pipeline_id", None),
+        )
+        for name in ("_seen_pending", "_sandbox_exposure"):
+            bucket = self.__dict__.get(name)
+            if bucket is None:
+                bucket = []
+                setattr(self, name, bucket)
+            bucket.extend(rows)
+
+    # ─── Proposer sandbox (``proposer_sandbox``; off by default). With it off, analyze, implement,
+    # review, select and learnings call ``meta_agent.run`` in the eval worktree exactly as before
+    # and nothing below runs. With it on, each of them runs through ``_run_proposer`` in a per-stage sandbox
+    # (``sandbox.py`` / ``sandbox_enter.py``), the reads audit can reject the iteration, and the
+    # review path commits the staged scope (the sandbox has no ``.git``).
+
+    def _run_proposer(self, i: int, stage: str, prompt: str, *, plan_mode: bool, timeout_s: int, log_name: str):
+        """``_run_proposer_in_sandbox`` with the lineage files (SEEN.json, HELDOUT.json) out of
+        the worktree for the whole stage (the skill directory is a live bind into the sandbox),
+        so the proposer can neither read nor edit them (R27). A file present after the stage was
+        written by the proposer: recorded for the lint, then replaced by the saved bytes."""
+        hidden = self._hide_lineage_files()
+        try:
+            return self._run_proposer_in_sandbox(i, stage, prompt, plan_mode=plan_mode,
+                                                 timeout_s=timeout_s, log_name=log_name)
+        finally:
+            self._restore_lineage_files(hidden)
+
+    def _hide_lineage_files(self) -> dict[str, bytes | None]:
+        saved: dict[str, bytes | None] = {}
+        if self.__dict__.get("worktree") is None:
+            return saved
+        monet = Path(self.worktree.monet_dir)
+        for rel in self._lineage_files().files:
+            path = monet / rel
+            saved[rel] = path.read_bytes() if path.is_file() else None
+            if path.exists():
+                path.unlink()
+        return saved
+
+    def _restore_lineage_files(self, saved: dict[str, bytes | None]) -> None:
+        if self.__dict__.get("worktree") is None:
+            return
+        monet = Path(self.worktree.monet_dir)
+        tampered = self.__dict__.get("_lineage_tamper")
+        if tampered is None:
+            tampered = set()
+            self._lineage_tamper = tampered
+        for rel, body in saved.items():
+            path = monet / rel
+            if path.exists():
+                tampered.add(rel)
+                self.log.error("proposer wrote %s during a stage; restoring the pipeline's copy", rel)
+                path.unlink()
+            if body is not None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(body)
+
+    def _sandbox_rules_block(self) -> str:
+        """The sandbox rules for the analyze / implement prompts (``sandbox.sandbox_rules_block``);
+        "" with ``proposer_sandbox`` off, so the default prompts are unchanged. Edit roots: the
+        skill root, plus ``hooks.lane_scope(lane)["allow"]`` for a code or env node. Owned files:
+        the lineage files the stage hides (SEEN / HELDOUT) and the PROVENANCE sidecars."""
+        if not self.cfg.proposer_sandbox:
+            return ""
+        from . import sandbox as sb
+        from .lineage_files import HELDOUT_NAME, PROVENANCE_NAME, SEEN_NAME
+        roots = [self._skill_root()]
+        lane = "env" if self._is_env_node() else "code" if self._is_code_node() else None
+        if lane is not None:
+            roots += [p for p in (self._lane_scope(lane).get("allow") or []) if p not in roots]
+        return sb.sandbox_rules_block(roots, [SEEN_NAME, HELDOUT_NAME, PROVENANCE_NAME])
+
+    def _sandbox_policy(self):
+        """The host-specific sandbox settings: ``sandbox_hide_paths`` / ``sandbox_strip_globs``."""
+        from .sandbox import Policy
+        return Policy.from_config(self.cfg.sandbox_hide_paths, self.cfg.sandbox_strip_globs)
+
+    def _sandbox_layout(self) -> tuple[str, list[str]]:
+        """(bind, mirror): the evolvee's skill directory (bound into the stage, so edits land in
+        the worktree) and the lane trees (the first component of each ``allow`` prefix of
+        ``hooks.lane_scope("code")`` / ``("env")``; copied in read-for-context, host paths
+        stripped, never copied back — which is why pipeline start refuses proposer_sandbox with
+        a code or env lane)."""
+        bind = self._skill_root()
+        mirror: list[str] = []
+        for lane in ("code", "env"):
+            for prefix in self._lane_scope(lane).get("allow") or []:
+                top = prefix.strip("/").split("/", 1)[0]
+                if top and top != bind and top not in mirror:
+                    mirror.append(top)
+        return bind, mirror
+
+    def _sandbox_instructions(self, tasks: list[str]) -> dict[str, str] | None:
+        """task -> instruction text for the stage's ``context/instructions/``: what
+        ``_stop_for_missing_instruction`` read, else ``hooks.claimed_instructions``. {} with the
+        default hooks (no instruction source); None when a task's text is blank or the hook
+        fails."""
+        if not self._hook_on("claimed_instructions"):
+            return {}
+        known = dict(self.__dict__.get("_instructions") or {})
+        wanted = list(dict.fromkeys(str(t) for t in tasks))
+        lookup = [t for t in wanted if not str(known.get(t) or "").strip()]
+        try:
+            fetched = dict(self.hooks.claimed_instructions(lookup) or {}) if lookup else {}
+        except Exception as exc:  # noqa: BLE001 — no text is a missing instruction
+            self.log.error("claimed_instructions failed: %s: %s", type(exc).__name__, exc)
+            return None
+        out = {t: str(known.get(t) or fetched.get(t) or "") for t in wanted}
+        if any(not text.strip() for text in out.values()):
+            return None
+        return out
+
+    def _run_proposer_in_sandbox(self, i: int, stage: str, prompt: str, *, plan_mode: bool, timeout_s: int, log_name: str):
+        """Run one proposer stage inside the sandbox. Returns (result, breach).
+
+        breach is None, ``deny``, ``unavailable``, ``ineffective``, ``unaudited`` or
+        ``missing_instruction``. A deny is a sandbox_breach and must stop the iteration before
+        mini-eval.
+        """
+        from . import sandbox as sb
+        log_path = self.cursor_log_dir / log_name
+        monet = Path(self.worktree.monet_dir)
+        root = sb.SANDBOX_ROOT / self.pipeline_id / f"iter_{i}" / stage
+        failing = []
+        for task in list(self.claimed_tasks or []):
+            for _task_id, sample, reward, path in self._failing_samples(task):
+                if reward <= 0.99:
+                    failing.append((sample, Path(path)))
+        teachers = list(self.__dict__.get("_skill_teacher_files") or [])
+        # R47: canaries are evaluated, never shown: no instruction file for a canary that is not
+        # claimed (so no context/instructions/ entry and no SEEN entry for it).
+        instructions = self._sandbox_instructions(
+            [str(t) for t in (self.claimed_tasks or [])] + [str(t) for t, _p in teachers])
+        if instructions is None:
+            return None, "missing_instruction"
+        policy = self._sandbox_policy()
+        bind, mirror = self._sandbox_layout()
+        check_path = self.pipeline_log_dir / f"iter_{i}_sandbox_check.txt"
+        backend = str(meta_agent.active_backend() or "").replace("_", "-")
+        try:
+            if not bind:
+                raise RuntimeError("no skill directory to bind (skill_path_markers names none)")
+            sandbox, rewritten = sb.prepare_sandbox(
+                root, monet,
+                failing=failing,
+                teachers=teachers,
+                instructions=instructions,
+                prompt=prompt,
+                path_rewrites=[
+                    (str(self.campaign_dir), "context"),
+                    (str(self.worktree.eval_dir), "."),
+                ],
+                bind=bind, mirror=mirror, policy=policy,
+            )
+            self._note_sandbox_exposure(sandbox)
+            spec = sb.write_spec(sandbox, monet, policy=policy, stage=stage, backend=backend, bind=bind)
+            prefix = sb.command_prefix(spec)
+            with check_path.open("a", encoding="utf-8") as handle:
+                handle.write("wrapper: " + " ".join(prefix) + "\n")
+        except Exception as exc:  # noqa: BLE001
+            self.log.error("sandbox unavailable: %s", exc)
+            return None, "unavailable"
+        result = meta_agent.run(
+            rewritten,
+            workspace=sandbox,
+            log_path=log_path,
+            model=self.cfg.meta_model,
+            plan_mode=plan_mode,
+            timeout_s=timeout_s,
+            reasoning_effort=self.cfg.meta_effort,
+            command_prefix=prefix,
+            sandbox=True,
+        )
+        try:
+            inside = sandbox / "namespace_check.txt"
+            if inside.is_file():
+                with check_path.open("a", encoding="utf-8") as handle:
+                    handle.write(inside.read_text(encoding="utf-8"))
+            if result.exit_code == sb.SANDBOX_SETUP_EXIT:
+                self.log.error("sandbox setup failed for %s", stage)
+                return result, "unavailable"
+            if result.exit_code == sb.SANDBOX_INEFFECTIVE_EXIT:
+                self.log.error("sandbox not effective for %s", stage)
+                return result, "ineffective"
+            proof = check_path.read_text(encoding="utf-8") if check_path.is_file() else ""
+            if not sb.sandbox_stage_effective(proof, stage):
+                self.log.error("sandbox check missing or not empty for %s", stage)
+                return result, "ineffective"
+            opened, audit = load_stage_reads(log_path, claude_code=backend == "claude-code")
+            if audit:
+                self.log.error("reads audit unreadable for %s", stage)
+                return result, audit
+            report, denies = sb.reads_report(stage, opened, policy)
+            existing = self.pipeline_log_dir / f"iter_{i}_reads.txt"
+            previous = existing.read_text() if existing.is_file() else ""
+            self._write_stage(f"iter_{i}_reads.txt", previous + report)
+            if denies:
+                self.log.error("sandbox breach in %s: %s", stage, denies[:3])
+                return result, "deny"
+            return result, None
+        finally:
+            stage_home = sandbox / "home"
+            if stage_home.exists():
+                shutil.rmtree(stage_home, ignore_errors=True)
+
+    def _stop_for_missing_instruction(self, i: int, outcome) -> bool:
+        """Read the claimed and canary tasks' instructions (``hooks.claimed_instructions``)
+        before analyze. An empty instruction aborts before the stage. The text is not taken
+        from a trajectory. With the default hooks there is no instruction source: no check."""
+        if not self._hook_on("claimed_instructions"):
+            return False
+        canaries = [str(task) for task in (self.cfg.guard_canary_tasks or [])]
+        needed = list(dict.fromkeys([str(task) for task in (self.claimed_tasks or [])] + canaries))
+        try:
+            got = dict(self.hooks.claimed_instructions(needed) or {})
+        except Exception as exc:  # noqa: BLE001 — no text is a missing instruction
+            self.log.error("claimed_instructions failed: %s: %s", type(exc).__name__, exc)
+            got = {}
+        texts = {task: str(got.get(task) or "") for task in needed}
+        self._instructions = texts
+        missing = [task for task, text in texts.items() if not text.strip()]
+        if not missing:
+            return False
+        self.log.error("missing instruction: %s", " ".join(missing))
+        outcome.reason = "missing_instruction"
+        self._write_decision(i, "reject missing_instruction")
+        self._persist_iteration_outcome(
+            outcome, stage="analyze", outcome_name="missing_instruction",
+        )
+        return True
+
+    def _rollback_proposer_tree(self) -> None:
+        """Return the worktree to the pre-iteration commit and drop stray edits.
+
+        ``reset_to`` drops tracked changes. Untracked files under the skill directory and the
+        lane trees are removed so the next iteration starts clean.
+        """
+        sha = self.__dict__.get("_pre_iter_sha")
+        if not sha or self.__dict__.get("worktree") is None:
+            return
+        monet = Path(self.worktree.monet_dir)
+        worktree.reset_to(monet, sha)
+        bind, mirror = self._sandbox_layout()
+        roots = [r for r in [bind, *mirror] if r]
+        if roots:
+            subprocess.run(
+                ["git", "-C", str(monet), "clean", "-fd", "--", *roots],
+                check=False, capture_output=True, text=True,
+            )
+
+    def _stop_for_sandbox(self, i: int, outcome, breach: str | None) -> bool:
+        if breach == "deny":
+            outcome.reason = "sandbox_breach"
+            outcome.reverted = True
+            self._rollback_proposer_tree()
+            self._write_decision(i, "reject sandbox_breach")
+            self._persist_iteration_outcome(
+                outcome, stage="guard", outcome_name="sandbox_breach",
+            )
+            return True
+        if breach == "unavailable":
+            outcome.reason = "sandbox unavailable"
+            self._write_decision(i, "reject sandbox_unavailable")
+            self._persist_iteration_outcome(
+                outcome, stage="guard", outcome_name="sandbox_unavailable",
+            )
+            return True
+        if breach == "ineffective":
+            outcome.reason = "sandbox_not_effective"
+            outcome.reverted = True
+            self._rollback_proposer_tree()
+            self._write_decision(i, "reject sandbox_not_effective")
+            self._persist_iteration_outcome(
+                outcome, stage="guard", outcome_name="sandbox_not_effective",
+            )
+            return True
+        if breach == "unaudited":
+            outcome.reason = "sandbox_unaudited"
+            self._write_decision(i, "reject sandbox_unaudited")
+            self._persist_iteration_outcome(
+                outcome, stage="guard", outcome_name="sandbox_unaudited",
+            )
+            return True
+        if breach == "missing_instruction":
+            outcome.reason = "missing_instruction"
+            self._write_decision(i, "reject missing_instruction")
+            self._persist_iteration_outcome(
+                outcome, stage="analyze", outcome_name="missing_instruction",
+            )
+            return True
+        return False
+
+    def _record_implement_output(self, i: int, implement, *, retry: bool) -> None:
+        kind = "implement_retry_output" if retry else "implement_output"
+        self._save_prompt(i, kind, getattr(implement, "text", None) or "")
+
+    def _sandboxed_review(self, i: int, outcome, pre_iter_sha: str) -> bool:
+        """Step 3 under ``proposer_sandbox``. True: the iteration stops (a sandbox breach).
+
+        The review stage runs in the sandbox, which has no .git, so a review agent cannot
+        commit. Env and skill nodes commit the staged scope here instead; code nodes keep the
+        review stage, retried once on a timeout with the diff only."""
+        self._stage_allowed_scope()
+        if self._is_env_node() or not self._is_code_node():
+            kind = "env" if self._is_env_node() else "skill"
+            self.log.info("review: disabled for %s nodes", kind)
+            outcome.review_error = f"review: disabled for {kind} nodes"
+            outcome.review_duration_ms = 0
+            self._commit_staged_scope(i)
+            return False
+        review_prompt = self._render_review_prompt(i, pre_iter_sha)
+        self._save_prompt(i, "review", review_prompt)
+        review_started = time.monotonic()
+        review, breach = self._run_proposer(
+            i, "review", review_prompt,
+            plan_mode=False, timeout_s=self.cfg.review_timeout_s,
+            log_name=f"iter_{i}_review.log",
+        )
+        if self._stop_for_sandbox(i, outcome, breach):
+            return True
+        if review is not None and self._review_is_timeout(review.error):
+            self.log.info("review timed out; retry once at 300s with the diff only")
+            self._stage_allowed_scope()
+            review, breach = self._run_proposer(
+                i, "review_retry", self._review_diff_only_prompt(pre_iter_sha),
+                plan_mode=False, timeout_s=300,
+                log_name=f"iter_{i}_review_retry.log",
+            )
+            if self._stop_for_sandbox(i, outcome, breach):
+                return True
+        if review is None:
+            return False
+        outcome.review_duration_ms = int((time.monotonic() - review_started) * 1000)
+        if self._review_is_timeout(review.error):
+            self.log.info("review: skipped (timeout)")
+            outcome.review_error = "review: skipped (timeout)"
+            self._stage_allowed_scope()
+            self._commit_staged_scope(i)
+        else:
+            outcome.review_error = review.error
+            if review.error:
+                self.log.warning("review reported error: %s (continuing)", review.error)
+        self.log.info(
+            "review finished in %.1fs (timeout=%s, error=%s)",
+            outcome.review_duration_ms / 1000,
+            outcome.review_timed_out,
+            outcome.review_error or "none",
+        )
+        return False
+
+    def _review_is_timeout(self, error: str | None) -> bool:
+        err = (error or "").lower()
+        return "timed out" in err or "timeout after" in err
+
+    def _allowed_scope_roots(self) -> list[str]:
+        """Directories this node may add: an env or code node's ``lane_scope`` ``allow``
+        prefixes, else the evolvee's skill-path markers that name a directory."""
+        if self._is_env_node() or self._is_code_node():
+            scope = self._lane_scope("env" if self._is_env_node() else "code")
+            raw = list(scope.get("allow") or [])
+        else:
+            raw = [m for m in generalization._surface_paths("DARWINX_GATE_SKILL_PATH_MARKERS", ())
+                   if m.endswith("/") and not m.startswith("/")]
+            if not raw and self._skill_root():
+                raw = [self._skill_root()]
+        roots: list[str] = []
+        for part in raw:
+            root = str(part).strip().strip("/")
+            if root and root not in roots:
+                roots.append(root)
+        return roots
+
+    def _stage_allowed_scope(self) -> None:
+        """Stage every file under the allowed scope, including new untracked files. A code
+        node's ``deny`` prefixes are unstaged again."""
+        if self.__dict__.get("worktree") is None:
+            return
+        monet = Path(self.worktree.monet_dir)
+        roots = [r for r in self._allowed_scope_roots() if (monet / r).is_dir()]
+        if not roots:
+            return
+        proc = subprocess.run(
+            ["git", "-C", str(monet), "add", "--", *roots],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if self._is_code_node():
+            deny = [p.strip("/") for p in self._lane_scope("code").get("deny") or []]
+            if deny:
+                subprocess.run(
+                    ["git", "-C", str(monet), "reset", "-q", "--", *deny],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+        self.log.info("staged allowed scope %s rc=%s", ",".join(roots), proc.returncode)
+
+    def _commit_staged_scope(self, iteration: int) -> None:
+        """Commit the index when review did not. Empty index is a no-op."""
+        if self.__dict__.get("worktree") is None:
+            return
+        monet = str(self.worktree.monet_dir)
+        quiet = subprocess.run(
+            ["git", "-C", monet, "diff", "--cached", "--quiet"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if quiet.returncode == 0:
+            return
+        msg = (
+            f"Keep the iteration {iteration} edit under the allowed scope.\n\n"
+            "The review step did not commit these files.\n"
+        )
+        proc = subprocess.run(
+            ["git", "-C", monet, "commit", "-m", msg],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.log.info("scope commit rc=%s", proc.returncode)
+        if proc.returncode != 0:
+            self.log.info("scope commit stderr: %s", (proc.stderr or "")[:300])
+
+    def _review_diff_only_prompt(self, base: str) -> str:
+        """Second review: the diff, with no transcript and no log paths."""
+        monet = str(self.worktree.monet_dir)
+        diff = subprocess.run(
+            ["git", "-C", monet, "diff", base],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+        staged = subprocess.run(
+            ["git", "-C", monet, "diff", "--cached"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+        body = (diff + "\n" + staged).strip()
+        if len(body) > 60000:
+            body = body[:60000] + "\n...[diff truncated]"
+        return (
+            "Review this diff only. Do not read transcripts or logs.\n"
+            "Commit it if it stays inside the allowed scope.\n\n"
+            + (body or "(empty diff)")
+        )
+
+    def _write_seen(self, base: str) -> None:
+        """SEEN.json = the parent's (at ``base``) + this pipeline's entries; HELDOUT.json frozen
+        from the config (first child), inherited, or appended once (R46). Committed together.
+
+        A proposer change to either file is recorded (``_seen_lint`` rejects the iteration) and
+        overwritten. The consistency check against the prompt runs on what was written."""
+        from .lineage_files import show_at
+        lf = self._lineage_files()
+        self._seen_tamper = False
+        self._seen_gaps = []
+        if self.worktree is None:
+            return
+        monet = Path(self.worktree.monet_dir)
+        rel, held_rel = lf.seen_rel, lf.heldout_rel
+        try:
+            for item in lf.files:
+                before = show_at(monet, base, item)
+                now = show_at(monet, "HEAD", item)
+                if now is not None and now != before:
+                    self._seen_tamper = True
+            if self.__dict__.get("_lineage_tamper"):
+                self._seen_tamper = True
+            inherited = lf.parse(show_at(monet, base, rel))
+            data = lf.merge(inherited, list(self.__dict__.get("_seen_pending") or []))
+            path = monet / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(lf.dumps(data), encoding="utf-8")
+            held_before = show_at(monet, base, held_rel)
+            held_path = monet / held_rel
+            append = list((self.__dict__.get("_heldout_plan") or {}).get("append") or [])
+            source = str(self.cfg.lineage_heldout_source or "config")
+            record = [{"tasks": sorted(append), "at": getattr(getattr(self, "child_node", None), "id", None),
+                       "source": source}] if append else []
+            if held_before is not None and not append:
+                held_path.write_text(held_before, encoding="utf-8")       # inherited unchanged
+            elif held_before is not None:                                 # R46: the one append
+                held = lf.parse_heldout(held_before)
+                held_path.write_text(lf.dumps_heldout(
+                    list(held["tasks"]) + append, frozen_at=held["frozen_at"], source=held["source"],
+                    appended=list(held.get("appended") or []) + record), encoding="utf-8")
+            elif self.cfg.lineage_heldout_tasks or append:
+                held_path.write_text(lf.dumps_heldout(
+                    list(self.cfg.lineage_heldout_tasks or []) + append,
+                    frozen_at=getattr(getattr(self, "parent_node", None), "id", None),
+                    source=source, appended=record,
+                ), encoding="utf-8")
+            elif held_path.exists():
+                held_path.unlink()
+            self._seen_gaps = lf.missing(
+                data, list(self.__dict__.get("_failing_pieces") or []),
+                list(self.__dict__.get("_skill_teacher_tasks") or []),
+                list(self.__dict__.get("_self_contrast_pieces") or []),
+            ) + lf.missing_exposure(data, list(self.__dict__.get("_sandbox_exposure") or []))
+            self._seen_gaps = list(dict.fromkeys(self._seen_gaps))
+            paths = [rel] + ([held_rel] if held_path.exists() or held_before is not None else [])
+            subprocess.run(["git", "-C", str(monet), "add", "-A", "--", *paths], capture_output=True, text=True, check=False)
+            quiet = subprocess.run(["git", "-C", str(monet), "diff", "--cached", "--quiet", "--", *paths],
+                                   capture_output=True, text=True, check=False)
+            if quiet.returncode != 0:
+                done = subprocess.run(
+                    ["git", "-C", str(monet), "commit", "-m",
+                     f"Record the tasks this node's prompts and sandboxes saw ({rel}).\n", "--", *paths],
+                    capture_output=True, text=True, check=False,
+                )
+                self.log.info("seen commit rc=%s (%d tasks)", done.returncode, len(data))
+                if done.returncode != 0:
+                    self._seen_gaps = ["commit_failed"]
+        except Exception as exc:  # noqa: BLE001 — fail closed in _seen_lint
+            self.log.error("SEEN.json not written: %s: %s", type(exc).__name__, exc)
+            self._seen_gaps = [f"write_failed:{type(exc).__name__}"]
+
+    def _seen_lint(self) -> tuple[list[str], list[str]]:
+        """(reasons, details): proposer edits of the lineage files, and prompt content with no
+        SEEN entry. Any reason rejects the iteration at Layer 2."""
+        rel = self._lineage_files().seen_rel
+        reasons: list[str] = []
+        details: list[str] = []
+        if self.__dict__.get("_seen_tamper"):
+            reasons.append(f"{rel}: edited by the proposer (the pipeline owns it)")
+            for path in sorted(self.__dict__.get("_lineage_tamper") or []):
+                details.append(f"{path}: written by the proposer during a stage")
+        gaps = list(self.__dict__.get("_seen_gaps") or [])
+        if gaps:
+            reasons.append(f"{rel}: {len(gaps)} prompt item(s) without a seen entry")
+            details.extend(f"{rel}: missing {gap}" for gap in gaps)
+        return reasons, details
+
+    def _lineage_seen(self) -> dict[str, list[str]]:
+        """R50-4: tasks any lineage node saw, rejected and stopped ones included (their SEEN
+        commits were reset, so the HEAD SEEN.json does not hold them)."""
+        try:
+            from . import lineage_history as lh
+            return lh.lineage_seen(self._results_root(), root_commit=self._lineage_root_commit(),
+                                   repos=self._lineage_repos(), files=self._lineage_files())
+        except Exception as exc:  # noqa: BLE001 — unknown is not unseen: refuse the append
+            self.log.error("lineage SEEN unreadable: %s", exc)
+            return {self._base_task(t): ["lineage SEEN unreadable"]
+                    for t in (self.cfg.lineage_heldout_append or [])}
+
+    def _heldout_pending(self) -> set[str]:
+        """R46: pending held-out tasks (config), hidden from the proposer like held-out."""
+        return {self._base_task(t) for t in (self.cfg.lineage_heldout_pending or [])}
+
+    def _lineage_heldout(self) -> list[str]:
+        """This node's held-out set: the inherited HELDOUT.json, else the config's."""
+        from .lineage_files import show_at
+        lf = self._lineage_files()
+        if self.__dict__.get("worktree") is not None:
+            try:
+                held = lf.parse_heldout(show_at(Path(self.worktree.monet_dir), "HEAD", lf.heldout_rel))
+            except Exception as exc:  # noqa: BLE001 — unreadable: exclude what the config says
+                self.log.error("HELDOUT.json unreadable: %s", exc)
+                held = None
+            if held is not None:
+                return list(held["tasks"])
+        return [self._base_task(t) for t in (self.cfg.lineage_heldout_tasks or [])]
+
+    def _proposer_excluded(self) -> set[str]:
+        """Tasks that may reach the proposer nowhere as teachers, self-contrast pairs or lineage
+        history rows: the lineage's held-out set, the pending held-out tasks (R46), the canaries
+        and ``teacher_exclude`` (R47). Canaries are evaluated, never shown."""
+        held = set(self._lineage_heldout())
+        canaries = {self._base_task(t) for t in (self.cfg.guard_canary_tasks or [])}
+        extra = {self._base_task(t) for t in (self.cfg.teacher_exclude or [])}
+        return held | self._heldout_pending() | canaries | extra
+
+    def _stop_for_heldout(self, i: int, outcome) -> bool:
+        """Refuse an iteration whose held-out set does not line up (R27, R46).
+
+        Accepted: no HELDOUT.json yet (the first child commit freezes the config's set, plus the
+        configured append); an inherited set equal to the config's (plus, once, the configured
+        append when none of it was seen by the lineage); an inherited set already equal to
+        config + append. Refused: anything else (heldout_conflict); an append that is not a
+        subset of pending; an append task already seen; a claimed or canary task that is
+        held-out or pending."""
+        from .lineage_files import show_at
+        lf = self._lineage_files()
+        base = self._base_task
+        self._heldout_plan = {"append": []}
+        wanted = {base(t) for t in (self.cfg.lineage_heldout_tasks or [])}
+        pending = self._heldout_pending()
+        append = {base(t) for t in (self.cfg.lineage_heldout_append or [])}
+
+        def refuse(reason: str, detail: str) -> bool:
+            self.log.error("%s: %s", reason, detail)
+            outcome.reason = f"{reason}: {detail}"
+            self._write_decision(i, f"reject {reason}")
+            self._persist_iteration_outcome(outcome, stage="analyze", outcome_name=reason)
+            return True
+
+        if append - pending:
+            return refuse("heldout_append_not_pending", " ".join(sorted(append - pending)))
+        if self.worktree is None:
+            return False
+        monet = Path(self.worktree.monet_dir)
+        held = lf.parse_heldout(show_at(monet, "HEAD", lf.heldout_rel))
+        inherited = set(held["tasks"]) if held else set()
+        roles = {base(t) for t in (self.claimed_tasks or [])} | \
+            {base(t) for t in (self.cfg.guard_canary_tasks or [])}
+        hidden = roles & (wanted | pending | inherited)
+        if hidden:
+            return refuse("heldout_claimed", " ".join(sorted(hidden)))
+        if not wanted and not append:
+            return False
+        if held is None or inherited == wanted:
+            todo = sorted(append - inherited)
+        elif append and inherited == wanted | append:
+            todo = []                                     # appended by an earlier node
+        else:
+            self.log.error("lineage_heldout_tasks %s (+ append %s) differ from the inherited %s %s",
+                           sorted(wanted), sorted(append), lf.heldout_rel, held["tasks"])
+            outcome.reason = "heldout_conflict"
+            self._write_decision(i, "reject heldout_conflict")
+            self._persist_iteration_outcome(outcome, stage="analyze", outcome_name="heldout_conflict")
+            return True
+        if todo:
+            seen_data = lf.load_at(monet, "HEAD") or {}
+            lineage = self._lineage_seen()                                   # R50-4
+            already = sorted(t for t in todo if lf.is_seen(seen_data, t) or t in lineage)
+            if already:
+                for t in already:
+                    self.log.error("heldout append: %s already seen: %s", t,
+                                   "; ".join(lineage.get(t, [f"{lf.seen_rel} at HEAD"])[:3]))
+                return refuse("heldout_append_seen", " ".join(already))
+        self._heldout_plan = {"append": todo}
+        return False
+
+    def _write_decision(self, i: int, line: str) -> None:
+        self._write_stage(f"iter_{i}_decision.txt", line)
+
+    def _known_task_ids(self) -> set[str]:
+        """Every task id this run names (claimed, canaries, subset, held-out, pending): what the
+        lineage history masks in quoted lint text (R59)."""
+        names = list(self.claimed_tasks or []) + list(self.cfg.guard_canary_tasks or []) + \
+            list(self.cfg.subset_tasks or []) + list(self.cfg.lineage_heldout_tasks or []) + \
+            list(self.cfg.lineage_heldout_pending or [])
+        return {str(t) for t in names} | {self._base_task(t) for t in names}
+
+    def _compute_lineage_history(self, i: int) -> None:
+        """R44: the lineage history block (every evaluated node, in every campaign under the
+        results root, whose parent commit is the lineage root commit or descends from it), led
+        by the R68 "Tasks of this run" block. Never stops the iteration."""
+        self._lineage_history_text, self._lineage_history_nodes = "", 0
+        self._lineage_history_attempts = []
+        if self.worktree is None or self._is_lane_node():
+            return
+        try:
+            from . import lineage_history as lh
+            root_commit = self._lineage_root_commit()
+            canaries = {str(t) for t in (self.cfg.guard_canary_tasks or [])}
+            hidden = self._proposer_excluded() - canaries                 # held-out + pending
+            known = self._known_task_ids()
+            attempts = lh.collect(self._results_root(), root_commit=root_commit,
+                                  repos=self._lineage_repos(), sample_scores=self._job_scores,
+                                  skill_pathspec=self._skill_pathspec(),
+                                  exclude=[getattr(getattr(self, "child_node", None), "id", "")],
+                                  hide=hidden, mark=canaries,             # R68: canaries' numbers only
+                                  recompute_rows=self._recompute_rows(),  # R61/R68 (task_mean)
+                                  mask=lambda text: lh.mask_task_ids(text, known))
+            text, shown = lh.render(attempts, same_parent_commit=str(self.parent_node.commit_sha or ""))
+            task_rows = [(str(t), "active") for t in (self.claimed_tasks or []) if str(t) not in hidden]
+            task_rows += [(t, "canary") for t in sorted(canaries) if t not in hidden
+                          and t not in {r[0] for r in task_rows}]
+            tasks_text = lh.tasks_block(attempts, task_rows,
+                                        lambda t: self._parent_ksample_scores(t)[0])     # R68 item 5
+            if tasks_text:
+                text = tasks_text + ("\n\n" + text if text else "")
+        except Exception as exc:  # noqa: BLE001 — a missing history must not stop the iteration
+            self.log.warning("lineage history unavailable: %s", exc)
+            return
+        self._lineage_history_text, self._lineage_history_nodes = text, shown
+        self._lineage_history_attempts = lh.order(attempts, str(self.parent_node.commit_sha or ""))[:shown]
+        self.log.info("lineage history: %d node(s), %d chars (root %s)", shown, len(text), root_commit[:12])
+
+    def _recompute_rows(self):
+        """R61/R68: the merged gate rows (mini-eval + the escalation jobs its gate record names,
+        void samples left out) and the ``iter_<i>_gate.recomputed.txt`` verdict for the lineage
+        history and the repair table: ``gate_recompute.recompute_rows`` on the benchmark's
+        ``sample_scores``. Only under gate_basis=task_mean (its gate record names those jobs);
+        otherwise None (the mini-eval rows)."""
+        if self.cfg.gate_basis != "task_mean":
+            return None
+        from functools import partial
+
+        from . import gate_recompute
+        return partial(gate_recompute.recompute_rows, sample_scores=self.hooks.sample_scores)
+
+    def _repair_panel(self) -> list[str] | None:
+        """This run's active and canary tasks (None when the config names neither)."""
+        tasks = [str(t) for t in list(self.cfg.subset_tasks or []) + list(self.cfg.guard_canary_tasks or [])]
+        return tasks or None
+
+    def _repair_plan(self) -> dict | None:
+        """R52-2: the lineage-wide repair target on this base commit (``repair.find_target`` over
+        every campaign state.db), or None (the node starts fresh). Logged either way."""
+        if self.worktree is None or self._is_lane_node():
+            return None
+        from . import repair as repair_mod
+        from .gate_units import claim_tolerance
+        mode = self._gate_tolerance()
+        try:
+            target, why = repair_mod.find_target(
+                self._results_root(), base_commit=str(self.parent_node.commit_sha or ""),
+                parent_scores_of=lambda t: self._parent_ksample_scores(t)[0],
+                tol_of=lambda parent: claim_tolerance(parent, mode), margin=_regression_margin(),
+                sample_scores=self._job_scores,
+                exclude=[getattr(self.child_node, "id", "")],
+                panel=self._repair_panel(),        # R52-2 addendum
+                recompute_rows=self._recompute_rows())                     # R61/R68 (task_mean)
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("repair plan unreadable: %s", exc)
+            return None
+        self.log.info("repair: %s", why if target else f"none ({why})")
+        if target is None:
+            return None
+        monet = str(self.worktree.monet_dir)
+        tried = target["tried"]
+
+        def have() -> bool:
+            return subprocess.run(["git", "-C", monet, "cat-file", "-e", f"{tried}^{{commit}}"],
+                                  capture_output=True, check=False).returncode == 0
+
+        if not have():   # another campaign's worktree: the commit is in the local origin
+            subprocess.run(["git", "-C", monet, "fetch", "-q", "origin", tried], capture_output=True, check=False)
+        if not have():
+            self.log.warning("repair child of %s: commit %s not found; fresh child",
+                             target["node"][:8], tried[:12])
+            return None
+        return target
+
+    def _setup_repair_child(self) -> None:
+        """R52: start from the near-miss node's skill files (uncommitted, so the whole diff vs the
+        base is scanned and gated against the BASE), mark the child, build the prompt block."""
+        self._repair_text, self._repair_plan_data = "", None
+        plan = self._repair_plan()
+        if plan is None:
+            return
+        monet = str(self.worktree.monet_dir)
+        base = str(self.parent_node.commit_sha or "HEAD")
+
+        def git(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(["git", "-C", monet, *args], capture_output=True, text=True, check=False)
+
+        changed = git("diff", "--name-status", base, plan["tried"], "--", self._skill_pathspec()).stdout
+        for line in changed.splitlines():
+            status, _, path = line.partition("\t")
+            if status.startswith("D"):
+                git("rm", "-q", "--", path)
+            elif path:
+                git("checkout", plan["tried"], "--", path)
+        from .repair import ensure_notes_column
+        try:
+            ensure_notes_column(self.conn)
+            row = self.conn.execute("SELECT notes FROM nodes WHERE id = ?", (self.child_node.id,)).fetchone()
+            notes = json.loads((row[0] if row else None) or "{}")
+        except Exception:  # noqa: BLE001
+            notes = {}
+        notes["repair_of"] = plan["node"]
+        tree.update_node(self.conn, self.child_node.id, notes=json.dumps(notes))
+        self._repair_plan_data = plan
+        self._repair_text = self._repair_block(plan)
+        self.log.info("repair child of %s for %s", plan["node"][:8], " ".join(plan["tasks"]))
+
+    def _repair_block(self, plan: dict) -> str:
+        """The rejected node's gate (or subset-final) table and skill diff, and the instruction."""
+        from . import lineage_history as lh
+        tasks = list(plan["tasks"])
+        diff = lh._skill_diff([str(self.worktree.monet_dir)], str(self.parent_node.commit_sha or ""),
+                              plan["tried"], self._skill_pathspec())
+        final = plan.get("source") == "final reject"                     # R71
+        parts = [
+            f"### Repair child of {plan['node'][:8]}",
+            f"The previous node on this base ({plan['node'][:8]}) raised a claimed task but was rejected "
+            + ("by its subset final eval (after the gate kept it) " if final else "")
+            + f"because {' and '.join(tasks)} dropped. Its skill changes are already in your working "
+            f"tree (diff below). Make the minimal change that restores {' and '.join(tasks)} without "
+            "losing the active gains. The gate is unchanged and compares against the base.",
+            ("Subset final of that node" if final else "Gate of that node")
+            + " (mean (passes/samples found)):\n" + lh._table(plan["gate"], roles=True),
+        ]
+        if diff:
+            parts.append("Its skill diff vs the base:\n```diff\n" + diff.rstrip() + "\n```")
+        self._repair_pieces = []
+        # The broken tasks' failing child samples and the base's passing ones (repair traces).
+        child_rows = {t: [r for r in self._job_sample_rows(plan.get("mini_job"), t) if r[2] <= 0.99][:2]
+                      for t in tasks}
+        base_rows = {t: [r for r in self._parent_samples_and_job(t)[0] if r[2] > 0.99][:1] for t in tasks}
+        try:
+            text, record = self._traces_hook("repair", tasks=tasks, child_rows=child_rows, base_rows=base_rows)
+        except Exception as exc:  # noqa: BLE001 — the block stands without its traces
+            self.log.warning("repair traces unavailable: %s", exc)
+            text, record = "", {}
+        if text:
+            parts.append(text.strip("\n"))
+            self._repair_pieces = [p for p in record.get("pieces") or [] if isinstance(p, dict)]
+        return "\n\n".join(parts)
+
+    def _with_lineage_blocks(self, ctx: dict[str, Any]) -> dict[str, Any]:
+        """Prompt-template slots ``lineage_history_block`` / ``repair_block`` when their switch is
+        on; ``ctx`` unchanged otherwise."""
+        if self.cfg.lineage_history:
+            ctx["lineage_history_block"] = self.__dict__.get("_lineage_history_text") or ""
+        if self.cfg.near_miss_repair:
+            ctx["repair_block"] = self.__dict__.get("_repair_text") or ""
+        return ctx
+
+    def _append_lineage_blocks(self, i: int, prompt: str) -> str:
+        """The analyze prompt plus the repair and lineage-history blocks a template did not
+        already place through its ``{{ repair_block }}`` / ``{{ lineage_history_block }}`` slot."""
+        blocks = []
+        if self.cfg.near_miss_repair:
+            blocks.append(self.__dict__.get("_repair_text") or "")
+        if self.cfg.lineage_history:
+            history = self.__dict__.get("_lineage_history_text") or ""
+            self._save_prompt(i, "prior_attempts", history or "(none)")
+            blocks.append(history)
+        for block in blocks:
+            if block and block not in prompt:
+                prompt = prompt.rstrip("\n") + "\n\n" + block + "\n"
+        return prompt
+
+    # ─── Proposer evidence through the benchmark hooks (R10/R17/R24/R26/R36a/R39/R40/R45/R47/
+    # R49-3/R54/R67/R68). Default hooks are no-ops and every trace block is off by default, so
+    # with both the prompts, Layer 2 and the iteration are MAIN's.
+
+    def _after_eval(self, stage: str, job_dir=None, **ctx: Any) -> None:
+        """``hooks.after_eval`` (only when the benchmark overrides it): on ``job_dir``, or, with
+        none given, on every job this pipeline has adjudicated (the parent's eval job and each
+        iteration's mini-eval job, the set osworld-v2's ``_drop_intermediate_pngs`` walked).
+        A hook that raises is logged; the run goes on."""
+        if not self._hook_on("after_eval"):
+            return
+        if job_dir is not None:
+            jobs = [Path(job_dir)]
+        else:
+            jobs = []
+            parent = self.__dict__.get("parent_node")
+            if parent is not None and getattr(parent, "job_log_path", None):
+                jobs.append(Path(parent.job_log_path))
+            for outcome in self.__dict__.get("iterations") or []:
+                job = getattr(outcome, "mini_eval_job_dir", None)
+                if job:
+                    jobs.append(Path(job))
+        for job in dict.fromkeys(jobs):
+            try:
+                self.hooks.after_eval(job, stage=stage, **ctx)
+            except Exception as exc:  # noqa: BLE001 — housekeeping never stops the run
+                self.log.warning("after_eval(%s, %s) failed: %s", stage, job, exc)
+
+    def _hook_on(self, name: str) -> bool:
+        """Whether the benchmark's hooks override ``name`` (a default hook is a no-op)."""
+        from beagle.benchmarks.base import EvolveHooks
+        return getattr(type(self.hooks), name, None) is not getattr(EvolveHooks, name, None)
+
+    def _claimed_instructions(self) -> dict[str, str]:
+        """task -> instruction text for the claimed tasks; "" where DarwinX does not know it
+        (the benchmark's lint may look it up)."""
+        known = dict(self.__dict__.get("_instructions") or {})
+        return {str(t): str(known.get(str(t)) or "") for t in dict.fromkeys(self.claimed_tasks or [])}
+
+    def _hook_edit_lint(self, diff_text: str, *, warn_only: bool = False) -> list:
+        """``hooks.edit_lint`` on a diff: [] with the default hooks. A lint that raises is a
+        violation (fail closed), except for the warn-only pass, which never rejects."""
+        try:
+            kwargs = {"warn_only": True} if warn_only else {}
+            return list(self.hooks.edit_lint(diff_text or "", self._claimed_instructions(), **kwargs) or [])
+        except Exception as exc:  # noqa: BLE001
+            if warn_only:
+                self.log.warning("edit_lint warn pass failed (ignored): %s", exc)
+                return []
+            return [generalization.Violation(kind="edit_lint_crashed", pattern=f"edit_lint crashed: {type(exc).__name__}: {exc}",
+                                             file=None, line="")]
+
+    @staticmethod
+    def _lint_reason(v) -> str:
+        """The rejection reason of a lint violation: file and rule, never the offending text."""
+        if isinstance(v, str):
+            return v
+        file, pattern = getattr(v, "file", None), str(getattr(v, "pattern", "") or getattr(v, "kind", ""))
+        return f"{file}: {pattern}" if file else pattern
+
+    def _record_edit_lint(self, i: int, diff_text: str, lint: list) -> list[str]:
+        """``iter_<i>_lint.txt`` (reasons, then the offending lines, then the inherited hits) and,
+        when there are any, ``iter_<i>_lint_warnings.txt`` (warn-only findings) when the benchmark
+        has an edit lint; returns the Layer-2 violation strings. The offending text stays in the
+        report file, out of the reasons the proposer reads."""
+        reasons = list(dict.fromkeys(self._lint_reason(v) for v in lint))
+        details = list(dict.fromkeys(f"{getattr(v, 'file', None) or '-'}: {getattr(v, 'line', '')}"
+                                     for v in lint if not isinstance(v, str) and getattr(v, "line", "")))
+        warnings = [self._lint_reason(v) for v in self._hook_edit_lint(diff_text, warn_only=True)]
+        if warnings:
+            self.log.info("edit_lint WARN (not a reject): %s", "; ".join(warnings))
+            self._write_stage(f"iter_{i}_lint_warnings.txt", "\n".join(warnings))
+        self._skill_disclosures = warnings
+        self._edit_lint = {"result": "reject" if reasons else "clean", "reasons": reasons,
+                           "details": details, "warnings": warnings}
+        self.log.info("edit_lint: %s", ("HARD-REJECT: " + "; ".join(reasons)) if reasons else "clean")
+        self._write_lint_report(i)
+        return [f"edit-lint: {r}" for r in reasons]
+
+    def _write_files_written(self, i: int, base: str) -> None:
+        """``iter_<i>_files.txt``: the files the iteration changed since ``base`` (committed, then
+        uncommitted). Report only (gate_basis: task_mean): an error is logged, never raised."""
+        try:
+            monet = str(self.worktree.monet_dir)
+            parts: list[str] = []
+            for args in (
+                ["git", "-C", monet, "diff", "--name-status", base, "HEAD"],
+                ["git", "-C", monet, "status", "--porcelain"],
+            ):
+                proc = subprocess.run(args, capture_output=True, text=True, check=False)
+                parts.append("$ " + " ".join(args))
+                parts.append((proc.stdout or "").strip() or "(none)")
+            self._write_stage(f"iter_{i}_files.txt", "\n".join(parts))
+        except Exception as exc:  # noqa: BLE001 — a report must never stop the iteration
+            self.log.warning("files written report failed: %s", exc)
+
+    def _write_layer2_report(self, i: int, violations) -> None:
+        """``iter_<i>_layer2.txt``: "clean", or the Layer-2 violations as the proposer reads them.
+        Report only (gate_basis: task_mean): an error is logged, never raised."""
+        try:
+            if not violations:
+                self._write_stage(f"iter_{i}_layer2.txt", "clean")
+                return
+            self._write_stage(f"iter_{i}_layer2.txt",
+                              generalization.format_violations_for_prompt(violations))
+        except Exception as exc:  # noqa: BLE001 — a report must never stop the iteration
+            self.log.warning("layer2 report failed: %s", exc)
+
+    def _write_lint_report(self, i: int) -> None:
+        inherited = list(self.__dict__.get("_inherited_lint") or [])
+        tail = f"\ninherited lint hits: {len(inherited)}" + "".join(
+            f"\ninherited {path}:{number} {kind}" for path, number, kind, _l in inherited)
+        report = self.__dict__.get("_edit_lint")
+        if not report:
+            self._write_stage(f"iter_{i}_lint.txt", "not run" + tail)
+            return
+        body = "\n".join([str(report.get("result", ""))] + list(report.get("reasons") or [])
+                         + list(report.get("details") or []))
+        self._write_stage(f"iter_{i}_lint.txt", body + tail)
+
+    def _skill_files(self) -> list[tuple[str, Path]]:
+        """(relative path, file) of the evolvee's ``<skill root>/*/SKILL.md`` at the worktree."""
+        if self.worktree is None:
+            return []
+        monet = Path(self.worktree.monet_dir)
+        root = self._skill_root()
+        base = monet / root if root else monet
+        return [(str(path.relative_to(monet)), path) for path in sorted(base.glob("*/SKILL.md"))]
+
+    # ── campaign record and skill disclosure (lineage_history) ───────────────────────────
+
+    @staticmethod
+    def _git_head(repo: Path) -> str:
+        """``git rev-parse HEAD`` of ``repo``; "" when it cannot be read."""
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                capture_output=True, text=True, check=False, timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+
+    def _campaign_record(self) -> dict:
+        """Identity of this node: the teacher traces it was shown, its edit lint, its skill files'
+        hashes, the evolvee and DarwinX commits, the prompt overlay's hash, the evolver model and
+        the traces disclosed beside its skills."""
+        import hashlib
+
+        teachers: Any = [{"task": str(task), "trace_path": str(path)}
+                         for task, path in self.__dict__.get("_skill_teacher_files") or []]
+        skills = {}
+        for rel, path in self._skill_files():
+            try:
+                skills[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError:
+                continue
+        prompt_dir = self.cfg.prompt_dir or ""
+        prompt_sha = ""
+        if prompt_dir:
+            blob = hashlib.sha256()
+            for path in sorted(Path(prompt_dir).expanduser().glob("*")):
+                if path.is_file():
+                    blob.update(path.name.encode())
+                    blob.update(b"\0")
+                    blob.update(hashlib.sha256(path.read_bytes()).digest())
+            prompt_sha = blob.hexdigest()
+        evolvee = ""
+        if self.worktree is not None:
+            evolvee = self._git_head(Path(self.worktree.monet_dir))
+        child = self.__dict__.get("child_node")
+        if not evolvee and child is not None:
+            evolvee = child.commit_sha or ""
+        provenance = list(self.__dict__.get("_skill_provenance") or [])
+        warnings = list(self.__dict__.get("_skill_disclosures") or [])
+        return {
+            "teacher": teachers or "none",
+            "edit_lint": self.__dict__.get("_edit_lint") or {"result": "not_run", "reasons": []},
+            "skill_sha256": skills,
+            "evolvee_commit": evolvee,
+            "plugin_commit": self._git_head(Path(__file__).resolve().parents[5]),
+            "prompt_dir_sha": prompt_sha,
+            "evolver_model": self.cfg.cursor_model,
+            "skill_disclosures": provenance + [w for w in warnings if w not in provenance],
+        }
+
+    def _stamp_campaign_record(self) -> None:
+        """Write the campaign record onto the node (``nodes.notes``, merged over what is there)
+        and its eval rows' metadata. lineage_history only (it adds ``nodes.notes`` to a state.db
+        without it). A failure is logged, never raised."""
+        if not self.cfg.lineage_history:
+            return
+        node = self.__dict__.get("child_node") or self.__dict__.get("parent_node")
+        if node is None:
+            return
+        try:
+            from .repair import ensure_notes_column
+            record = self._campaign_record()
+            ensure_notes_column(self.conn)
+            row = self.conn.execute("SELECT notes FROM nodes WHERE id = ?", (node.id,)).fetchone()
+            try:
+                prev = json.loads((row[0] if row else None) or "{}")
+            except (json.JSONDecodeError, TypeError):
+                prev = {}
+            notes = {**(prev if isinstance(prev, dict) else {}), **record}
+            tree.update_node(self.conn, node.id, notes=json.dumps(notes))
+            rows = self.conn.execute(
+                "SELECT id, metadata_json FROM node_evals WHERE campaign = ? AND node_id = ?",
+                (self.cfg.campaign, node.id),
+            ).fetchall()
+            for eval_id, meta_json in rows:
+                try:
+                    meta = json.loads(meta_json or "{}")
+                except json.JSONDecodeError:
+                    meta = {}
+                meta["campaign_record"] = record
+                self.conn.execute("UPDATE node_evals SET metadata_json = ? WHERE id = ?",
+                                  (json.dumps(meta), eval_id))
+            self.conn.commit()
+            self.log.info("campaign record on %s lint=%s teacher=%s", node.id,
+                          (record.get("edit_lint") or {}).get("result"),
+                          "none" if record.get("teacher") == "none" else "set")
+        except Exception as exc:  # noqa: BLE001 — bookkeeping must never break the pipeline
+            self.log.warning("campaign record stamp failed: %s", exc)
+
+    def _skill_disclosure_records(self) -> list[tuple[str, str]]:
+        """(task, trace path) of every trace this skill node was given, sorted, one per path:
+        the pieces and teacher files the benchmark's ``proposer_traces`` reported as included in
+        this iteration's prompts, and the claimed tasks' sample traces (``sample_scores``) in the
+        parent's and its ancestors' eval jobs."""
+        found: list[tuple[str, str]] = []
+        for item in self.__dict__.get("_failing_pieces") or []:
+            if isinstance(item, dict) and item.get("included") and item.get("traj"):
+                found.append((self._base_task(item.get("task")), str(item["traj"])))
+        for key in ("_self_contrast_pieces", "_repair_pieces"):
+            for item in self.__dict__.get(key) or []:
+                if isinstance(item, dict) and item.get("included", True) and item.get("traj"):
+                    found.append((self._base_task(item.get("task")), str(item["traj"])))
+        for task, path in self.__dict__.get("_skill_teacher_files") or []:
+            if path:
+                found.append((self._base_task(task), str(path)))
+        claimed = [str(t) for t in self.claimed_tasks or []]
+        for job in self._ancestor_job_paths():
+            for task in claimed:
+                for row in self._job_sample_rows(job, task):
+                    if row[3] and Path(row[3]).is_file():
+                        found.append((task, row[3]))
+        out: dict[str, str] = {}
+        for task, path in found:
+            out.setdefault(path, str(task))
+        return sorted(((task, path) for path, task in out.items()), key=lambda item: (item[0], item[1]))
+
+    def _write_skill_disclosure(self, base: str) -> None:
+        """Write the traces this skill node was given to a PROVENANCE.json beside every skill file
+        it changed since ``base`` and commit them. Never touches a skill file; the sidecar is
+        lineage bookkeeping (``LineageFiles``), so the diff scans skip it and nothing injects it.
+        lineage_history only; never on a lane node. A failure is logged, never raised."""
+        self._skill_provenance = []
+        if self.worktree is None:
+            return
+        try:
+            records = self._skill_disclosure_records()
+            self._skill_provenance = [f"provenance: {task} {path}" for task, path in records]
+            if not records:
+                return
+            monet = Path(self.worktree.monet_dir)
+            listed = subprocess.run(["git", "-C", str(monet), "diff", "--name-only", base, "HEAD"],
+                                    capture_output=True, text=True, check=False)
+            skills = {rel for rel, _path in self._skill_files()}
+            lf = self._lineage_files()
+            payload = lf.dumps_provenance(records)
+            changed: list[str] = []
+            for name in dict.fromkeys((listed.stdout or "").splitlines()):
+                rel = lf.provenance_rel(name) if name in skills else None
+                if rel is None:
+                    continue
+                dest = monet / rel
+                if dest.is_file() and dest.read_text(encoding="utf-8") == payload:
+                    continue
+                dest.write_text(payload, encoding="utf-8")
+                changed.append(rel)
+            self.log.info("skill provenance files: %s", ", ".join(changed) or "none")
+            if not changed:
+                return
+            added = subprocess.run(["git", "-C", str(monet), "add", "--", *changed],
+                                   capture_output=True, text=True, check=False)
+            if added.returncode != 0:
+                self.log.warning("skill provenance add failed: %s", (added.stderr or "")[:200])
+                return
+            committed = subprocess.run(["git", "-C", str(monet), "commit", "-m",
+                                        "Record skill provenance beside the skill.\n"],
+                                       capture_output=True, text=True, check=False)
+            self.log.info("skill provenance commit rc=%s", committed.returncode)
+            if committed.returncode != 0:
+                self.log.info("skill provenance stderr: %s", (committed.stderr or "")[:300])
+        except Exception as exc:  # noqa: BLE001 — bookkeeping must never break the iteration
+            self.log.warning("skill provenance failed: %s", exc)
+
+    def _inherited_lint_hits(self) -> list[tuple[str, int, str, str]]:
+        """R40: (file, line number, kind, line) of every parent skill line the benchmark's
+        ``edit_lint`` would reject if it were added (the worktree is still at the parent before
+        analyze). The same lint, one line at a time. Logged and shown; never a reject."""
+        if not self._hook_on("edit_lint") or self.worktree is None or self._is_lane_node():
+            return []
+        hits: list[tuple[str, int, str, str]] = []
+        instructions = self._claimed_instructions()
+        try:
+            for rel, path in self._skill_files():
+                for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+                    if not line.strip():
+                        continue
+                    diff = f"diff --git a/{rel} b/{rel}\n--- a/{rel}\n+++ b/{rel}\n@@ -0,0 +1 @@\n+{line}\n"
+                    found = self.hooks.edit_lint(diff, instructions) or []
+                    for kind in dict.fromkeys(str(getattr(v, "kind", "") or "lint") for v in found):
+                        hits.append((rel, number, kind, line))
+        except Exception as exc:  # noqa: BLE001 — a missing hint must not stop the iteration
+            self.log.warning("inherited lint scan failed: %s", exc)
+            return []
+        self.log.info("inherited lint hits: %d", len(hits))
+        for rel, number, kind, _line in hits:
+            self.log.info("inherited lint hit %s:%d %s", rel, number, kind)
+        return hits
+
+    def _lint_rules_text(self) -> str:
+        """R39 ``hooks.lint_rules_text`` (the rules the edit lint enforces) plus, R40, the parent
+        lines that already break them. "" with the default hooks."""
+        text = ""
+        if self._hook_on("lint_rules_text") and self.worktree is not None:
+            try:
+                text = str(self.hooks.lint_rules_text(Path(self.worktree.monet_dir)) or "")
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning("lint_rules_text failed: %s", exc)
+        hits = list(self.__dict__.get("_inherited_lint") or [])
+        if hits:
+            kinds = ", ".join(dict.fromkeys(kind for _f, _n, kind, _l in hits))
+            listed = "\n".join(f"- {f}:{n} ({kind}): {line.strip()}" for f, n, kind, line in hits)
+            extra = (f"The current skill files already break the lint ({kinds}) in these lines:\n"
+                     f"{listed}\nRewrite those lines in task-independent words in this iteration; "
+                     "leaving them unchanged is fine only if you do not edit them.")
+            text = text + ("\n\n" if text else "") + extra
+        return text
+
+    def _claimed_apps(self) -> dict[str, list[str]]:
+        """R10: claimed task -> its skill areas (``hooks.related_apps``); tasks with none left out."""
+        out: dict[str, list[str]] = {}
+        for task in dict.fromkeys(self.claimed_tasks or []):
+            try:
+                apps = [str(a) for a in (self.hooks.related_apps(str(task)) or []) if str(a)]
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning("related_apps(%s) failed: %s", task, exc)
+                apps = []
+            if apps:
+                out[str(task)] = apps
+        return out
+
+    def _claimed_apps_block(self, claimed_apps: dict[str, list[str]]) -> str:
+        if not claimed_apps:
+            return ""
+        root = self._skill_root()
+        where = f"`{root}/<area>/SKILL.md`" if root else "`<area>/SKILL.md`"
+        lines = [(f"Related skill areas of the claimed tasks (each claimed task needs a {where} "
+                  "for at least one of its areas):")]
+        lines += [f"- {task}: {', '.join(apps)}" for task, apps in claimed_apps.items()]
+        return "\n".join(lines)
+
+    def _skill_coverage_gap(self) -> list[tuple[str, list[str]]]:
+        """R10: claimed tasks none of whose skill areas holds a SKILL.md after implement."""
+        claimed_apps = self._claimed_apps()
+        if not claimed_apps or self.worktree is None:
+            return []
+        present = {Path(rel).parent.name for rel, _p in self._skill_files()}
+        return [(task, apps) for task, apps in claimed_apps.items() if not set(apps) & present]
+
+    def _format_missing_skills(self, gap: list[tuple[str, list[str]]]) -> str:
+        root = self._skill_root()
+        where = f"{root}/<area>/SKILL.md" if root else "<area>/SKILL.md"
+        lines = [(f"Skill coverage check failed. Every claimed task needs {where} for at least one "
+                  "of its related areas. Missing:")]
+        lines += [f"- {task}: {', '.join(apps)}" for task, apps in gap]
+        return "\n".join(lines)
+
+    def _with_evidence_context(self, ctx: dict[str, Any]) -> dict[str, Any]:
+        """Template slots for the hook-driven blocks (a template that does not use one ignores
+        it): ``lint_rules_block``, ``claimed_apps_block``, ``allowed_skill_dirs``, and empty
+        ``lineage_history_block`` / ``repair_block`` when their switch left them unset."""
+        claimed_apps = self._claimed_apps()
+        ctx["lint_rules_block"] = self._lint_rules_text()
+        ctx["claimed_apps_block"] = self._claimed_apps_block(claimed_apps)
+        ctx["allowed_skill_dirs"] = list(dict.fromkeys(a for apps in claimed_apps.values() for a in apps))
+        ctx.setdefault("lineage_history_block", "")
+        ctx.setdefault("repair_block", "")
+        return ctx
+
+    def _append_unplaced(self, prompt: str, ctx: dict[str, Any]) -> str:
+        """The prompt plus the lint rules and the related skill areas, when non-empty and the
+        template did not place them (R36a: a rule that rejects proposer output is shown)."""
+        for key in ("lint_rules_block", "claimed_apps_block"):
+            block = str(ctx.get(key) or "")
+            if block and block not in prompt:
+                prompt = prompt.rstrip("\n") + "\n\n" + block + "\n"
+        return prompt
+
+    # Sample rows: (task, sample, score, trace path), read through hooks.sample_scores(samples=True).
+
+    def _job_sample_rows(self, job, task: str, *, crash_counts: bool = False) -> list[tuple[str, str, float, str]]:
+        """``task``'s samples in one job, void ones left out (R27); an agent-crash sample is
+        left out too unless ``crash_counts`` (R68: a measured failure)."""
+        if not job or not Path(job).is_dir():
+            return []
+        try:
+            got = self.hooks.sample_scores(job, samples=True) or {}
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("sample rows of %s unreadable: %s", job, exc)
+            return []
+        rows: list[tuple[str, str, float, str]] = []
+        for key, samples in got.items():
+            if self._base_task(key) != self._base_task(task):
+                continue
+            for s in samples or []:
+                if not isinstance(s, dict) or s.get("void") or (s.get("crash") and not crash_counts):
+                    continue
+                try:
+                    rows.append((str(task), str(s["sample"]), float(s["score"]), str(s.get("trace") or "")))
+                except (KeyError, TypeError, ValueError):
+                    continue
+        return rows
+
+    def _void_samples(self, job, task: str) -> list[str]:
+        """R68: "<sample> (<why>)" for ``task``'s void or agent-crash samples in ``job``."""
+        if not job or not Path(job).is_dir():
+            return []
+        try:
+            got = self.hooks.sample_scores(job, samples=True) or {}
+        except Exception:  # noqa: BLE001
+            return []
+        return [f"{s.get('sample')} ({s.get('void') or 'agent crash'})"
+                for key, samples in got.items() if self._base_task(key) == self._base_task(task)
+                for s in samples or [] if isinstance(s, dict) and (s.get("void") or s.get("crash"))]
+
+    def _node_job_paths(self, node) -> list[str]:
+        jobs: list[str] = []
+        if node is None:
+            return jobs
+        if getattr(node, "job_log_path", None):
+            jobs.append(str(node.job_log_path))
+        try:
+            rows = self.conn.execute(
+                "SELECT job_log_path FROM node_evals WHERE node_id = ? AND job_log_path IS NOT NULL",
+                (node.id,),
+            ).fetchall()
+            jobs.extend(str(row[0]) for row in rows if row[0])
+        except Exception as exc:  # noqa: BLE001 — no node_evals table: the node's own job only
+            self.log.debug("node_evals of %s unreadable: %s", node.id, exc)
+        return list(dict.fromkeys(jobs))
+
+    def _ancestor_job_paths(self) -> list[str]:
+        """Eval jobs of the parent and its ancestors."""
+        jobs: list[str] = []
+        node = self.parent_node
+        seen: set[str] = set()
+        while node is not None and node.id not in seen:
+            seen.add(node.id)
+            jobs.extend(self._node_job_paths(node))
+            if not getattr(node, "parent_id", None):
+                break
+            node = tree.get_node(self.conn, node.parent_id)
+        return list(dict.fromkeys(jobs))
+
+    def _parent_samples_and_job(self, task: str) -> tuple[list[tuple[str, str, float, str]], str]:
+        """The parent's samples of ``task``: its eval job with the most valid samples of it.
+        Only the parent node's own jobs, never a teacher index; void samples left out (R27)."""
+        best: list[tuple[str, str, float, str]] = []
+        best_job = ""
+        for job in self._node_job_paths(getattr(self, "parent_node", None)):
+            rows = self._job_sample_rows(job, task)
+            if len(rows) > len(best):
+                best, best_job = rows, str(job)
+        return best, best_job
+
+    @staticmethod
+    def _job_protocol(job: str) -> str | None:
+        """What a job ran: model, agent and the scalar benchmark options of its run config
+        (``run.beagle.json``, else ``run.json``). None without a readable config."""
+        for name in ("run.beagle.json", "run.json"):
+            try:
+                data = json.loads((Path(job) / name).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            config = data.get("config") if isinstance(data, dict) else None
+            if not isinstance(config, dict):
+                continue
+            options = ((config.get("benchmark") or {}).get("options")) or {}
+            return json.dumps({
+                "model": (config.get("model") or {}).get("name"),
+                "agent": (config.get("agent") or {}).get("name"),
+                "options": {k: v for k, v in options.items()
+                            if isinstance(v, (str, int, float, bool)) or v is None},
+            }, sort_keys=True)
+        return None
+
+    def _earlier_child_pass(self, task: str, parent_job: str, *, partial_above: float | None = None,
+                            strictly_above: float | None = None):
+        """R45: a passing sample of ``task`` from an earlier child of this lineage (rejected ones
+        included), most recent child first, on the parent job's protocol. (task, sample, score,
+        trace, child node id) or None. R54 ``partial_above``: instead the best non-passing sample
+        over all such children scoring at least ``partial_above`` (and above ``strictly_above``)."""
+        want = self._job_protocol(parent_job) if parent_job else None
+        if not want:
+            self.log.info("self-contrast %s: parent job has no run config; no child pass", task)
+            return None
+        from . import lineage_history as lh
+        children = lh.lineage_child_jobs(
+            self._results_root(), root_commit=self._lineage_root_commit(), repos=self._lineage_repos(),
+            exclude=[getattr(getattr(self, "child_node", None), "id", "")])
+        best = None
+        for node_id, job in children:
+            if partial_above is None:
+                rows = [r for r in self._job_sample_rows(job, task) if r[2] > 0.99]
+            else:
+                rows = [r for r in self._job_sample_rows(job, task) if partial_above - 1e-9 <= r[2] <= 0.99
+                        and (strictly_above is None or r[2] > strictly_above + 1e-9)]
+            if not rows:
+                continue
+            if self._job_protocol(job) != want:
+                self.log.info("self-contrast %s: child %s job ran another protocol; skipped", task, str(node_id)[:8])
+                continue
+            if partial_above is None:
+                return rows[0] + (str(node_id)[:8],)
+            top = max(rows, key=lambda r: r[2])
+            if best is None or top[2] > best[2] + 1e-9:
+                best = top + (str(node_id)[:8],)
+        return best
+
+    def _traces_hook(self, block: str, **ctx: Any) -> tuple[str, dict]:
+        """``hooks.proposer_traces(block, ...)`` with the instructions and a record dict."""
+        record: dict = {}
+        text = self.hooks.proposer_traces(
+            block, instructions=dict(self.__dict__.get("_instructions") or {}), record=record, **ctx) or ""
+        return str(text), record
+
+    def _self_contrast_trace_block(self) -> str:
+        """R24 (``self_contrast_traces``): per claimed task, one passing and one failing sample
+        side by side. The pass side is the parent's own; failing that an earlier lineage child's
+        pass (R45); failing that the best partial child sample at least 0.10 above the parent
+        mean and above every parent sample (R54). An agent-crash sample may be the failing side
+        (R68). Held-out, pending, canary and excluded tasks are never paired."""
+        self._self_contrast_pieces, self._self_contrast_block = [], ""
+        self._self_contrast_no_pair = {}
+        if not self.cfg.self_contrast_traces:
+            return ""
+        excluded = self._proposer_excluded()
+        pairs = []
+        for task in [str(t) for t in self.claimed_tasks or []]:
+            if self._base_task(task) in excluded:
+                self.log.error("self-contrast: excluded task %s is claimed; not paired", task)
+                continue
+            rows, job = self._parent_samples_and_job(task)
+            passing = [r for r in rows if r[2] > 0.99]
+            failing = [r for r in rows if r[2] <= 0.99]
+            if not rows:
+                self._self_contrast_no_pair[task] = "no valid parent sample"
+            elif passing and not failing:
+                crashed = [r for r in self._job_sample_rows(job, task, crash_counts=True) if r[2] <= 0.99]
+                if crashed:
+                    failing = crashed[:1]
+                    self.log.info("self-contrast %s: failing side is an agent-crash sample %s", task, crashed[0][1])
+                else:
+                    void = self._void_samples(job, task)
+                    self._self_contrast_no_pair[task] = (
+                        f"parent passed every valid sample ({len(passing)}/{len(rows)})"
+                        + (f"; its failing sample(s) are void: {', '.join(void)}" if void else ""))
+            if passing and failing:
+                pairs.append((passing[0], failing[0]))
+                self.log.info("self-contrast %s: parent %d/%d", task, len(passing), len(rows))
+            elif failing and not passing:
+                try:
+                    child = self._earlier_child_pass(task, job)
+                    if child is None:
+                        parent_mean = sum(r[2] for r in rows) / len(rows)
+                        child = self._earlier_child_pass(task, job, partial_above=parent_mean + 0.10,
+                                                         strictly_above=max(r[2] for r in rows))
+                        if child is not None:
+                            child = child + (parent_mean,)
+                except Exception as exc:  # noqa: BLE001 — a missing pair must not stop analyze
+                    self.log.warning("self-contrast %s: child pass lookup failed: %s", task, exc)
+                    child = None
+                if child is None:
+                    self._self_contrast_no_pair[task] = (
+                        f"parent 0/{len(rows)} and no earlier lineage child has a pass, or a partial "
+                        "sample >= parent mean + 0.10 and above every parent sample, on this protocol")
+                else:
+                    pairs.append((child, failing[0]))
+                    self.log.info("self-contrast %s: parent 0/%d, %s from earlier child %s (score %.3f)",
+                                  task, len(rows), "partial" if len(child) > 5 else "pass", child[4], child[2])
+        if not pairs:
+            return ""
+        block, record = self._traces_hook("self_contrast", pairs=pairs)
+        self._self_contrast_pieces = list(record.get("pieces") or [])
+        self._self_contrast_block = block
+        return block
+
+    def _failing_samples(self, task: str) -> list[tuple[str, str, float, str]]:
+        """``task``'s samples at or below 0.99 in the parent's and its ancestors' eval jobs."""
+        found: list[tuple[str, str, float, str]] = []
+        seen: set[str] = set()
+        for job in self._ancestor_job_paths():
+            for row in self._job_sample_rows(job, task, crash_counts=True):
+                if row[2] <= 0.99 and row[3] not in seen:
+                    seen.add(row[3])
+                    found.append(row)
+        return found
+
+    def _claimed_by_parent_mean(self) -> list[str]:
+        """R49: claimed tasks by ascending parent mean (most headroom first); unknown last."""
+        from .gate_units import pass_and_partial
+        means: dict[str, float] = {}
+        for task in [str(t) for t in self.claimed_tasks or []]:
+            try:
+                scores = self._parent_ksample_scores(task)[0]
+            except Exception:  # noqa: BLE001 — order only
+                scores = []
+            means[task] = pass_and_partial(scores)[1] if scores else 2.0
+        return sorted(means, key=lambda t: (means[t], t))
+
+    def _failing_claimed_trace_block(self) -> str:
+        """R3/R49-3 (``failing_claimed_traces``): the claimed tasks' failing samples, tasks in
+        ascending parent mean, rendered by ``hooks.proposer_traces("failing")``. A hook that
+        raises stops the analyze stage (the prompt could not be audited)."""
+        self._failing_pieces, self._failing_block = [], ""
+        if not self.cfg.failing_claimed_traces:
+            return ""
+        rows: list[tuple[str, str, float, str]] = []
+        for task in [str(t) for t in self.claimed_tasks or []]:
+            rows.extend(self._failing_samples(task))
+        if not rows:
+            return ""
+        block, record = self._traces_hook("failing", rows=rows, task_order=self._claimed_by_parent_mean())
+        self._failing_pieces = list(record.get("pieces") or [])
+        self._failing_block = block
+        if block:
+            self.log.info("failing claimed traces: %d piece(s)", sum(1 for p in self._failing_pieces
+                                                                     if p.get("included")))
+        return block
+
+    def _skill_teacher_block(self) -> str:
+        """R26/R47 (``teacher_corpus``): passing episodes of other tasks from the teacher index,
+        never a claimed task's own and never an excluded task, rendered by
+        ``hooks.proposer_traces("teacher")``. A failure rejects the iteration (fail closed)."""
+        self._teacher_block_failed = False
+        self._skill_teacher_tasks, self._skill_teacher_files = [], []
+        if not self.cfg.teacher_corpus:
+            return ""
+        try:
+            from .teacher_supervision import load_corpus
+            corpus = Path(str(self.cfg.teacher_corpus)).expanduser()
+            text, record = self._traces_hook(
+                "teacher", claimed=[str(t) for t in self.claimed_tasks or []], rows=load_corpus(corpus),
+                corpus=corpus, self_only=str(self.cfg.teacher_sources or "self") != "all",
+                exclude=sorted(self._proposer_excluded()))
+        except Exception as exc:  # noqa: BLE001 — fail closed
+            self.log.error("skill teachers failed: %s", exc)
+            self._teacher_block_failed = True
+            return ""
+        self._skill_teacher_tasks = [str(t) for t in record.get("tasks") or []]
+        self._skill_teacher_files = [(str(t), Path(p)) for t, p in record.get("files") or []]
+        if self._skill_teacher_tasks:
+            self.log.info("skill teachers: %s", " ".join(self._skill_teacher_tasks))
+        return text
+
+    def _evidence_blocks(self) -> str:
+        """The teacher, failing-trace and self-contrast blocks of the analyze prompt, each ""
+        unless its field is set (``teacher_corpus``, ``failing_claimed_traces``,
+        ``self_contrast_traces``)."""
+        if not (self.cfg.teacher_corpus or self.cfg.failing_claimed_traces
+                or self.cfg.self_contrast_traces) or self._is_lane_node():
+            return ""
+        return self._skill_teacher_block() + self._failing_claimed_trace_block() + self._self_contrast_trace_block()
+
+    def _stop_for_teacher_block(self, i: int, outcome) -> bool:
+        if not self.__dict__.get("_teacher_block_failed"):
+            return False
+        outcome.reason = "teacher_block_failed"
+        self._write_decision(i, "reject teacher_block_failed")
+        self._persist_iteration_outcome(outcome, stage="analyze", outcome_name="teacher_block_failed")
+        return True
+
+    def _trace_stats_on(self) -> bool:
+        return bool(self.cfg.failing_claimed_traces or self.cfg.self_contrast_traces
+                    or self.cfg.teacher_corpus or self.cfg.lineage_history)
+
+    def _write_trace_stats(self, i: int, prompt: str, analyze) -> bool:
+        """``iter_<i>_trace_stats.txt``: ``hooks.proposer_traces("trace_stats")`` (what of each
+        trace the analyze prompt held) plus, with ``lineage_history``, the history's size (R44).
+        Nothing is written when both are empty. A hook that raises or text that cannot be written
+        sets ``_trace_stats_failed`` (``_stop_for_trace_stats`` rejects: no audit)."""
+        self._trace_stats_failed = False
+        try:
+            prompt_path = self.prompts_dir_path / f"iter_{i}_analyze.md"
+            prompt_bytes = prompt_path.stat().st_size if prompt_path.is_file() else len((prompt or "").encode())
+            usage = getattr(analyze, "usage", None)
+            body, _record = self._traces_hook(
+                "trace_stats", failing_text=self.__dict__.get("_failing_block") or "",
+                failing_pieces=list(self.__dict__.get("_failing_pieces") or []),
+                teacher_tasks=list(self.__dict__.get("_skill_teacher_tasks") or []),
+                contrast_text=self.__dict__.get("_self_contrast_block") or "",
+                contrast_pieces=list(self.__dict__.get("_self_contrast_pieces") or []),
+                contrast_no_pair=dict(self.__dict__.get("_self_contrast_no_pair") or {}),
+                prompt_bytes=prompt_bytes, usage=usage if isinstance(usage, dict) else {})
+            if self.cfg.lineage_history:
+                body = (body.rstrip("\n") + "\n" if body else "") + (
+                    f"lineage_history chars={len(self.__dict__.get('_lineage_history_text') or '')} "
+                    f"nodes={int(self.__dict__.get('_lineage_history_nodes') or 0)}\n")
+            if not body:
+                return False
+            self._write_stage(f"iter_{i}_trace_stats.txt", body)
+        except Exception as exc:  # noqa: BLE001 — fail closed in _stop_for_trace_stats
+            self.log.error("trace stats not written: %s: %s", type(exc).__name__, exc)
+            try:
+                self._write_stage(f"iter_{i}_trace_stats.txt", f"trace stats failed: {type(exc).__name__}\n")
+            except Exception as write_exc:  # noqa: BLE001 — the reject does not need the file
+                self.log.error("trace stats failure not recorded: %s", write_exc)
+            self._trace_stats_failed = True
+            return False
+        return True
+
+    def _stop_for_trace_stats(self, i: int, outcome) -> bool:
+        if not self.__dict__.get("_trace_stats_failed"):
+            return False
+        outcome.reason = "trace_stats_failed"
+        self._write_decision(i, "reject trace_stats_failed")
+        self._persist_iteration_outcome(outcome, stage="analyze", outcome_name="trace_stats_failed")
+        return True
+
+    def _write_tasks_report(self) -> None:
+        """R44 B (``lineage_history``): ``hooks.tasks_report`` written to ``<run dir>/TASKS.json``
+        and ``<results>/lineage_<root12>/TASKS.json``. Nothing when the hook returns nothing;
+        never stops the run."""
+        try:
+            monet = str(self.worktree.monet_dir) if self.__dict__.get("worktree") else ""
+            root_commit = self._lineage_root_commit()
+            body = self.hooks.tasks_report(
+                claimed=[str(t) for t in self.claimed_tasks or []],
+                canaries=[str(t) for t in (self.cfg.guard_canary_tasks or [])],
+                heldout=self._lineage_heldout(),
+                teachers=[t for t, _p in (self.__dict__.get("_skill_teacher_files") or [])],
+                extra_tasks=list(self.cfg.subset_tasks or []),
+                parent_scores_of=lambda t: self._parent_ksample_scores(str(t))[0],
+                results_root=self._results_root(), root_commit=root_commit, repo=monet)
+            if not body:
+                return
+            tasks_of = body.get("tasks") if isinstance(body, dict) else None
+            if isinstance(tasks_of, dict):
+                for row in self.__dict__.get("_zero_rows") or []:             # R62: per sample
+                    entry = tasks_of.get(row["task"])
+                    if isinstance(entry, dict):
+                        entry.setdefault("suspicious_zeros", []).append(dict(row))
+            text = json.dumps(body, indent=2, sort_keys=True) + "\n"
+            paths = [Path(self.cfg.reports_root) / "TASKS.json"]
+            if root_commit:
+                paths.append(self._results_root() / f"lineage_{root_commit[:12]}" / "TASKS.json")
+            for path in paths:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            self.log.info("TASKS.json written: %s", " ".join(str(p) for p in paths))
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("TASKS.json not written: %s", exc)
+
     def _render_analyze_prompt(self, i: int, input_logs: Path) -> str:
         assert self.worktree and self.parent_node
         task_trial_groups = self._task_trial_groups_for(self.claimed_tasks, input_logs)
@@ -4457,6 +8247,8 @@ class SelfEvolvePipeline:
             template = "prune_analyze.md"
         else:
             template = "analyze.md"
+        if self._prompt_extras_on():
+            return self._render_analyze_with_extras(i, template, trials, task_trial_groups)
         _analyze_prompt = cursor_agent.render_prompt(
             self._template_path(template),
             self._prompt_context(
@@ -4470,6 +8262,51 @@ class SelfEvolvePipeline:
         # These were previously only reaching the GATE via analyze_digest_block; the
         # proposer never saw them. Append here so the proposer can actually use them.
         return _analyze_prompt + self._dual_supervision_block()
+
+    def _prompt_extras_on(self) -> bool:
+        """Whether the analyze / implement prompts take anything beyond MAIN's render (each term
+        is a field or a benchmark hook that adds prompt text). With none of them on, the
+        renderers run MAIN's code unchanged."""
+        return bool(
+            self.cfg.lineage_history or self.cfg.near_miss_repair
+            or self.cfg.teacher_corpus or self.cfg.failing_claimed_traces
+            or self.cfg.self_contrast_traces or self.cfg.prompt_dir
+            or self._hook_on("edit_lint") or self._hook_on("lint_rules_text")
+            or self._hook_on("related_apps")
+            or self._is_lane_node()
+            or self.cfg.proposer_sandbox
+        )
+
+    def _render_analyze_with_extras(self, i: int, template: str, trials: list,
+                                    task_trial_groups: list) -> str:
+        """``_render_analyze_prompt`` when :meth:`_prompt_extras_on`."""
+        if self.cfg.pipeline_kind != "regression_resolve" and self._is_lane_node():
+            template = self._lane_template()
+        ctx = self._prompt_context(
+            i,
+            parent_commit=self.parent_node.commit_sha,
+            trials=trials,
+            task_trial_groups=task_trial_groups,
+        )
+        if self._is_lane_node():
+            # A lane node reads its own template only: no skill evidence appended.
+            return (cursor_agent.render_prompt(self._template_path(template), self._lane_context(ctx))
+                    + self._sandbox_rules_block())
+        if self.cfg.lineage_history or self.cfg.near_miss_repair:
+            ctx = self._with_lineage_blocks(ctx)
+        ctx = self._with_evidence_context(ctx)
+        _analyze_prompt = cursor_agent.render_prompt(
+            self._template_path(template),
+            ctx,
+        )
+        if self.cfg.lineage_history or self.cfg.near_miss_repair:
+            _analyze_prompt = self._append_lineage_blocks(i, _analyze_prompt)
+        _analyze_prompt = self._append_unplaced(_analyze_prompt, ctx)
+        # Dual supervision INTO THE PROPOSER PROMPT (teacher SFT + self-contrast RL).
+        # These were previously only reaching the GATE via analyze_digest_block; the
+        # proposer never saw them. Append here so the proposer can actually use them.
+        return (_analyze_prompt + self._dual_supervision_block() + self._evidence_blocks()
+                + self._sandbox_rules_block())
 
     def _dual_supervision_block(self) -> str:
         """Teacher (SFT) + self-contrast (RL) reference blocks for the claimed tasks,
@@ -4498,7 +8335,21 @@ class SelfEvolvePipeline:
         )
         ctx = self._prompt_context(i, parent_commit=self.parent_node.commit_sha)
         ctx.update({"plan_path": str(plan_path), "plan_text": plan_text})
+        if self._prompt_extras_on():
+            return self._render_implement_with_extras(template, ctx)
         return cursor_agent.render_prompt(self._template_path(template), ctx)
+
+    def _render_implement_with_extras(self, template: str, ctx: dict) -> str:
+        """``_render_implement_prompt`` when :meth:`_prompt_extras_on`."""
+        if self.cfg.pipeline_kind != "regression_resolve" and self._is_lane_node():
+            return (cursor_agent.render_prompt(self._template_path(self._lane_template()),
+                                               self._lane_context(ctx))
+                    + self._sandbox_rules_block())
+        if self.cfg.lineage_history or self.cfg.near_miss_repair:
+            ctx = self._with_lineage_blocks(ctx)
+        ctx = self._with_evidence_context(ctx)
+        return (self._append_unplaced(cursor_agent.render_prompt(self._template_path(template), ctx), ctx)
+                + self._sandbox_rules_block())
 
     def _render_review_prompt(self, i: int, pre_iter_sha: str) -> str:
         assert self.worktree
@@ -4841,7 +8692,7 @@ class SelfEvolvePipeline:
             return ""
 
     def _template_path(self, name: str) -> Path:
-        return _prompt_path(name)
+        return _prompt_path(name, overlay=self.cfg.prompt_dir)
 
     def _save_prompt(self, i: int, kind: str, body: str) -> None:
         (self.prompts_dir_path / f"iter_{i}_{kind}.md").write_text(body)
@@ -4950,6 +8801,11 @@ class SelfEvolvePipeline:
             except Exception as e:  # noqa: BLE001 — never let the scan break the gate
                 cheat_reasons = []
                 self.log.warning("anti-cheat scan failed (ignored): %s", e)
+            if self._hook_on("edit_lint"):
+                eq_lint = self._hook_edit_lint(diff_text)
+                if eq_lint:
+                    cheat_reasons = list(cheat_reasons) + [
+                        "edit-lint: " + self._lint_reason(v) for v in eq_lint]
             if cheat_reasons:
                 from gate import matchfix_gate as _mfg
                 self.log.info(
@@ -5093,6 +8949,8 @@ class SelfEvolvePipeline:
     def _finalize(self) -> int:
         if not self.child_node:
             return 0
+        if self.cfg.env_rate and self.__dict__.get("_gate_error"):
+            return self._finalize_gate_error()
         tree.update_pipeline(self.conn, self.pipeline_id, status="eval")
         tree.heartbeat(self.conn, self.pipeline_id)
 
@@ -5272,6 +9130,14 @@ class SelfEvolvePipeline:
 
         archived_job_dir = self._archive_final_eval_job_if_small(final.job_dir)
         final.job_dir = archived_job_dir
+        if self.cfg.gate_basis == "task_mean":
+            mean_score, _means = _mean_node_score(final, self.hooks.sample_scores)
+            if mean_score is not None:
+                # R29: the node score is the mean of per-task mean scores, not the pass rate.
+                final.pass_rate_score = final.score
+                final.score = mean_score
+                self.log.info("final node score (mean score) %.4f; pass-rate score %.4f "
+                              "(reporting)", final.score, final.pass_rate_score)
         # ── Surface genuine claimed-task wins into the finalized eval ──────
         # The deferred / subset_final panel does NOT re-run this node's claimed
         # tasks, so a real claimed-task win (recorded per-iteration in
@@ -5280,27 +9146,34 @@ class SelfEvolvePipeline:
         # (reads node.solved_tasks) -- collapsing every node's solved set to the
         # shared guard panel and starving recombination of complementarity.
         # Additive + guarded: only ADDS proven wins; a failure degrades to no-op.
-        try:
-            import json as _json
-            _cw = {}
-            for (_crj,) in self.conn.execute(
-                "SELECT claimed_rewards_json FROM iteration_outcomes WHERE pipeline_id = ?",
-                (self.pipeline_id,),
-            ):
-                for _t, _r in (_json.loads(_crj or "{}") or {}).items():
-                    if _r is not None and float(_r) >= 1.0:
-                        _cw[_t] = max(_cw.get(_t, 0.0), float(_r))
-            if _cw:
-                final.solved_tasks = sorted(set(final.solved_tasks) | set(_cw))
-                final.task_rewards = {**(final.task_rewards or {}), **_cw}
-                final.unsolved_tasks = [t for t in (final.unsolved_tasks or []) if t not in _cw]
-                self.log.info(
-                    "claimed-win propagation: surfaced %d claimed-task win(s) into "
-                    "finalized solved set: %s", len(_cw), sorted(_cw),
-                )
-        except Exception as _e:
-            self.log.warning("claimed-win propagation skipped: %s", _e)
+        if self.cfg.gate_basis == "task_mean":
+            # R9(a): only a claimed task the final eval did not measure takes its
+            # mini-eval win; a measured one keeps its final value.
+            self._propagate_claimed_wins(final)
+        else:
+            try:
+                import json as _json
+                _cw = {}
+                for (_crj,) in self.conn.execute(
+                    "SELECT claimed_rewards_json FROM iteration_outcomes WHERE pipeline_id = ?",
+                    (self.pipeline_id,),
+                ):
+                    for _t, _r in (_json.loads(_crj or "{}") or {}).items():
+                        if _r is not None and float(_r) >= 1.0:
+                            _cw[_t] = max(_cw.get(_t, 0.0), float(_r))
+                if _cw:
+                    final.solved_tasks = sorted(set(final.solved_tasks) | set(_cw))
+                    final.task_rewards = {**(final.task_rewards or {}), **_cw}
+                    final.unsolved_tasks = [t for t in (final.unsolved_tasks or []) if t not in _cw]
+                    self.log.info(
+                        "claimed-win propagation: surfaced %d claimed-task win(s) into "
+                        "finalized solved set: %s", len(_cw), sorted(_cw),
+                    )
+            except Exception as _e:
+                self.log.warning("claimed-win propagation skipped: %s", _e)
         parent_eval = self._search_eval(self.parent_node)
+        if self.cfg.gate_basis == "task_mean" and self.cfg.rerun_allzero_parent_min is not None:
+            self._final_suspected_infra(final, parent_eval)                    # R66
         # Per-task scores restricted to the claimed tasks — the most
         # decision-relevant slice for the next iteration's picker prompt
         # and for the visualizer's Overview pane.
@@ -5315,20 +9188,37 @@ class SelfEvolvePipeline:
         parent_solved = parent_eval.solved_tasks if parent_eval else self.parent_node.solved_tasks
         parent_failed = parent_eval.failed_tasks if parent_eval else self.parent_node.failed_tasks
         parent_score = parent_eval.score if parent_eval else self.parent_node.score
-        improved_tasks, regressed_tasks = tree.task_deltas(
-            parent_solved=parent_solved,
-            parent_unsolved=self._parent_unsolved_for_deltas(
+        if self.cfg.gate_basis == "task_mean":
+            # R9(b)/R37(1): claimed tasks by mean score (claim_rose), canary drops.
+            improved_tasks, regressed_tasks = self._claimed_task_deltas(
+                final=final, parent_eval=parent_eval, parent_solved=list(parent_solved or []),
+            )
+        else:
+            improved_tasks, regressed_tasks = tree.task_deltas(
                 parent_solved=parent_solved,
-                parent_unsolved=parent_failed,
-            ),
-            child_solved=child_solved,
-            child_unsolved=child_failed,
-        )
+                parent_unsolved=self._parent_unsolved_for_deltas(
+                    parent_solved=parent_solved,
+                    parent_unsolved=parent_failed,
+                ),
+                child_solved=child_solved,
+                child_unsolved=child_failed,
+            )
         improved = (
             parent_score is not None and
             final.score is not None and
             final.score > parent_score
         )
+        if self.cfg.final_keep_rule == "claimed":
+            # R33/R29: claimed means plus the canary floor decide; the score is stored only.
+            score_improved = improved
+            improved = self._claimed_passes_improved(
+                final=final, parent_eval=parent_eval, parent_solved=list(parent_solved or []),
+            )
+            self.log.info(
+                "final decision: improved=%s (score %s -> %s, score_improved=%s, "
+                "not used for the decision)",
+                improved, parent_score, final.score, score_improved,
+            )
         node_eval = self._persist_node_eval_result(
             node_id=self.child_node.id,
             eval_kind="subset_final",
@@ -5346,7 +9236,10 @@ class SelfEvolvePipeline:
                 "panel_size": len(final_tasks or []),
                 "fixed_panel": _fixed_eval_panel(),
             },
+            deltas=(improved_tasks, regressed_tasks) if self.cfg.gate_basis == "task_mean" else None,
         )
+        if self.cfg.lineage_history:
+            self._write_tasks_report()                                  # R44 B: after the final eval
         # ─── Dynamic-equivalence EXTEND half of the contract ─────────────
         # A child is a real win only if it solves >=1 task the parent did
         # NOT and the net task delta is positive (extend the structure, not
@@ -5736,7 +9629,24 @@ class SelfEvolvePipeline:
             self.log.warning("could not archive final eval job %s", job_dir, exc_info=True)
             return job_dir
 
+    def _finalize_gate_error(self) -> int:
+        """Env gate error (the repro could not run): the node keeps its commit, unevaluated."""
+        shas = list(self.__dict__.get("_gate_error_shas") or [])
+        tip = shas[0] if shas else self.child_node.commit_sha
+        tree.update_node(self.conn, self.child_node.id, status="unevaluated", commit_sha=tip,
+                         commits_json=list(reversed(shas)) if shas else [])
+        self.child_node = tree.get_node(self.conn, self.child_node.id)
+        self.log.info("env gate error: node %s unevaluated, commit preserved %s",
+                      self.child_node.id, tip)
+        self._push_child_branch()
+        self._mark_done("unevaluated")
+        return 0
+
     def _mark_done(self, status: str) -> None:
+        if self.cfg.lineage_history:
+            self._stamp_campaign_record()
+        if self._hook_on("after_eval"):
+            self._after_eval("adjudicated")
         tree.update_pipeline(
             self.conn, self.pipeline_id,
             status=status, finished_at=tree.utcnow_iso(),
@@ -5855,15 +9765,25 @@ class SelfEvolvePipeline:
             },
         )
         self._save_prompt(0, "learnings", prompt)
-        result = meta_agent.run(
-            prompt,
-            workspace=self.worktree.eval_dir,
-            log_path=self.cursor_log_dir / "learnings.log",
-            model=self.cfg.meta_model,
-            plan_mode=True,                # learnings is read-only synthesis
-            timeout_s=self.cfg.picker_timeout_s,
-            reasoning_effort=self.cfg.meta_effort,
-        )
+        if self.cfg.proposer_sandbox:
+            # The learnings stage runs in its own sandbox like analyze / implement (osworld-v2).
+            result, breach = self._run_proposer(
+                0, "learnings", prompt, plan_mode=True,
+                timeout_s=self.cfg.picker_timeout_s, log_name="learnings.log",
+            )
+            if breach:
+                self.log.error("learnings sandbox %s", breach)
+                return
+        else:
+            result = meta_agent.run(
+                prompt,
+                workspace=self.worktree.eval_dir,
+                log_path=self.cursor_log_dir / "learnings.log",
+                model=self.cfg.meta_model,
+                plan_mode=True,                # learnings is read-only synthesis
+                timeout_s=self.cfg.picker_timeout_s,
+                reasoning_effort=self.cfg.meta_effort,
+            )
         if result.error:
             self.log.warning("learnings.md generation failed: %s", result.error)
             return

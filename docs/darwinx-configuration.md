@@ -295,6 +295,71 @@ algorithm:
 Use this only when a separate confirmation step will evaluate the selected candidates at the
 reported metric and sample count.
 
+## OSWorld-V2 integration fields
+
+These fields come from the OSWorld-V2 campaigns. Each one is declared on `DarwinXConfig` and on the
+driver's `PipelineConfig` under the same name, so a value set under `algorithm.hparams` reaches
+the pipeline directly; none is translated to a `DARWINX_*` variable. On `DarwinXConfig` every one
+of them is `None` by default, meaning unset: the `PipelineConfig` default shown below then applies.
+`PipelineConfig` is the single source of truth for defaults, and each reproduces the behaviour the
+pipeline had before the field existed. The OSWorld-V2 column is the value the
+OSWorld-V2 preset uses; "per campaign" means each campaign config sets it.
+
+Load-time rules (a value equal to the default counts as unset): `final_keep_rule: claimed`,
+`gate_tolerance: parent_sd`, `canary_escalate_k`, `escalate_claimed` and `rerun_allzero_parent_min`
+require `gate_basis: task_mean`; `escalate_claimed` requires
+`canary_escalate_k`; `near_miss_repair` requires `lineage_history`.
+
+| field | type | PipelineConfig default | behaviour at the default (as before) | OSWorld-V2 |
+|---|---|---|---|---|
+| `gate_basis` | `"legacy"` \| `"task_mean"` | `legacy` | canary fails on reward < 1.0 (or rate < 1 - `regression_margin` with `fractional_gate`); the iteration is kept when no canary fails | `task_mean` |
+| `final_keep_rule` | `"score"` \| `"claimed"` | `score` | a node is improved when its final score is strictly above the parent's | `claimed` |
+| `gate_tolerance` | `"fixed"` \| `"parent_sd"` | `fixed` | no claimed-task tolerance (read only under `task_mean`) | per campaign (`parent_sd` in some) |
+| `canary_escalate_k` | int \| None | None | no per-canary redraw (`gate_escalate_k` keeps its meaning: borderline re-run at that k). Under `task_mean`, `_run_mini_eval_screened` returns `_redraw_ambiguous_claimed`: MAIN's whole-set borderline re-run (score 0.34-0.67) is replaced by a per-task redraw, at `gate_escalate_k`, of the claimed tasks whose screen pass rate is exactly 1/3 or 2/3 | 3 |
+| `gate_escalate_k` | int \| None | None/0 (existing field) | no re-run. Set above the screen k: legacy re-runs the whole mini-eval set at that k when its score is borderline (0.34-0.67); `task_mean` instead redraws, alone at that k, each claimed task whose screen pass rate is exactly 1/3 or 2/3 (canaries and clear rates stay on the screen) | 3 (5 in some campaigns) |
+| `escalate_claimed` | bool | false | claimed tasks are not redrawn | true |
+| `rerun_allzero_parent_min` | float \| None | None | an all-zero child sample is not re-run | 0.8 |
+| `claim_active_failing_only` | bool | false | `priority_tasks` only reorders the claim pool | true |
+| `task_id_match` | `"substring"` \| `"token"` | `substring` | Layer 2 flags a diff that contains a claimed task id anywhere, even inside a longer number (`080` in `1080`) | `token` |
+| `step_error_tolerance` | int | 0 | an exception in an evolve step ends the run | 3 |
+| `infra_abort_rate` | float \| None | None | no baseline abort on the infra-failure rate | 0.20 |
+| `guard_canary_count` | int | 1 (existing field) | the driver's existing canary count | per campaign (2 or 4) |
+| `guard_canary_tasks` | list[str] | [] | canaries are picked from the parent's passing tasks | per campaign |
+| `lineage_heldout_tasks` | list[str] \| None | None | no held-out set is frozen into the lineage | per campaign |
+| `lineage_heldout_source` | str | `config` | provenance label only | per campaign |
+| `lineage_heldout_pending` | list[str] \| None | None | none | per campaign |
+| `lineage_heldout_append` | list[str] \| None | None | none | per campaign |
+| `lineage_root_commit` | str \| None | None | the lineage starts at the campaign's own root | per campaign |
+| `lineage_results_root` | str \| None | None | the lineage readers (`lineage_history`, `near_miss_repair`, held-out runs) scan only this run's `reports_root` (`self_evolve/*/state.db`, `*heldout*`), and `lineage_<root12>/TASKS.json` is written under it; set, it must be an existing directory: the shared results root whose run dirs (`<root>/*/self_evolve/*/state.db`, `<root>/*heldout*`) are scanned and under which `lineage_<root12>/TASKS.json` is written | the results root holding the campaigns' run dirs |
+| `baseline_from` | str \| list[str] \| None | None | the root is scored by a baseline eval | per campaign |
+| `lineage_history` | bool | false | the proposer sees no history of earlier nodes on the lineage | true |
+| `near_miss_repair` | bool | false | a child always starts from its parent | true |
+| `self_contrast_traces` | bool | false | no passing/failing trace pairs in the analyze prompt | true |
+| `failing_claimed_traces` | bool | false | no failing claimed-task trace block in the analyze prompt | true |
+| `teacher_corpus` | str \| None | None | no teacher traces | per campaign |
+| `teacher_sources` | `"self"` \| `"all"` | `self` | read only with `teacher_corpus` | per campaign |
+| `teacher_exclude` | list[str] \| None | None | none | per campaign |
+| `prompt_dir` | str \| None | None | the built-in prompt templates | per campaign |
+| `proposer_sandbox` | bool | false | proposer stages run unsandboxed | true: analyze, implement (and its retry), review, select and learnings run in a per-stage mount namespace (`sudo -n unshare`; the skill directory bound in, `context/` traces and instructions); the exec env is an allowlist; analyze and implement prompts get a "Sandbox rules" block (workspace is a copy, denied reads, edit roots, pipeline-owned files); a denied read in the stage log rejects the iteration (`sandbox_breach`) and resets the worktree; skill nodes commit the staged scope instead of a review stage. Skill nodes only: refused with `env_rate` > 0 or `skill_rate` < 1 (lane trees are copied in and never copied back). Supported proposers: `META_AGENT=claude_code` / the `claude-code` evolver (sandbox shape; needs `claude_code.env_file`) and standalone cursor; any other is refused (exit 93). Needs `skill_path_markers` to name the skill directory |
+| `sandbox_hide_paths` | list[str] | [] | none (read only with `proposer_sandbox`) | per host: the benchmark tree and results. Absolute directories: each existing one gets a second tmpfs in the stage namespace, a read inside one is denied (`hidden:<name>`), and paths under one are stripped from the prompt and the copied trees |
+| `sandbox_strip_globs` | list[str] | [] | none (read only with `proposer_sandbox`) | per host. Path globs (`fnmatch`; `*` also matches `/`): a read matching one is denied (`strip_glob:<glob>`), matching absolute paths are stripped from the prompt and the copied trees, and an absolute glob's existing directories are covered like `sandbox_hide_paths` |
+| `skill_rate` | float \| None | None | no skill/code/env lane split (0 with no env lane: every node is a code node; needs `gate_basis: task_mean` and `prompt_dir`) | per campaign |
+| `env_rate` | float \| None | None | no env lane (the fraction of nodes drawn as env nodes; needs `gate_basis: task_mean` and `prompt_dir`) | per campaign |
+| `env_target` | str \| None | None | none (the env template's `env_target` slot) | per campaign |
+| `env_target_doc` | str \| None | None | none (the env template's `env_target_doc` slot) | per campaign |
+| `code_theme` | str \| None | None | none (the code template's `code_theme` slot) | per campaign |
+| `code_trace` | str \| None | None | none (the code template's `code_trace` slot) | per campaign |
+
+Lane nodes read `env_implement.md` / `code_implement.md`, which the built-in prompt set does not
+ship: `prompt_dir` must provide them. Setting either rate without `prompt_dir` is refused at load
+time, and the launch refuses, before anything starts, a lane that can be drawn whose template is
+missing (`env_implement.md` when `env_rate` > 0; `code_implement.md` when `skill_rate` is 0 with no
+env lane). Their scope (Layer 2) and the env repro tree come from the benchmark's
+`EvolveHooks.lane_scope`, and env patches are applied with `EvolveHooks.env_gate`. With
+`env_rate` > 0 a benchmark whose `lane_scope("env")` is None is refused when the pipeline starts;
+the scope's optional `python` key names the interpreter for the env repro tests (default: DarwinX's
+own).
+
 ## Suggested progression
 
 ### Plumbing smoke

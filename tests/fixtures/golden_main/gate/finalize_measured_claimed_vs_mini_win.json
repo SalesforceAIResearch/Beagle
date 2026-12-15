@@ -1,0 +1,122 @@
+{
+ "expected": {
+  "copy_latest_node_eval": 0,
+  "eval_calls": [
+   {
+    "fn": "_run_full",
+    "k_samples": null,
+    "task_names": [
+     "X",
+     "Y",
+     "C1",
+     "C2"
+    ]
+   }
+  ],
+  "final_solved": [
+   "C1",
+   "C2",
+   "X",
+   "Y"
+  ],
+  "final_task_rewards": {
+   "C1": 1.0,
+   "C2": 1.0,
+   "X": 1.0,
+   "Y": 1.0
+  },
+  "node_eval": {
+   "improved_tasks": [
+    "X",
+    "Y"
+   ],
+   "regressed_tasks": [],
+   "score": 0.75,
+   "solved_tasks": [
+    "C1",
+    "C2",
+    "X",
+    "Y"
+   ],
+   "task_rewards": {
+    "C1": 1.0,
+    "C2": 1.0,
+    "X": 1.0,
+    "Y": 1.0
+   }
+  },
+  "reset_calls": 0,
+  "return": 0,
+  "status": "done",
+  "update_node": [
+   {
+    "commit_sha": "cccccccccccccccccccccccccccccccccccccccc",
+    "failed_tasks_json": [],
+    "improved_tasks_json": [
+     "X",
+     "Y"
+    ],
+    "regressed_tasks_json": [],
+    "score": 0.75,
+    "solved_tasks_json": [
+     "C1",
+     "C2",
+     "X",
+     "Y"
+    ],
+    "status": "completed"
+   }
+  ]
+ },
+ "id": "finalize_measured_claimed_vs_mini_win",
+ "inputs": {
+  "adaptive_subset_enabled": false,
+  "claimed_tasks": [
+   "X",
+   "Y"
+  ],
+  "final": {
+   "C1": 1.0,
+   "C2": 1.0,
+   "X": 0.0,
+   "Y": 1.0
+  },
+  "mini_claimed_rewards": [
+   {
+    "X": 1.0,
+    "Y": 1.0
+   }
+  ],
+  "parent": {
+   "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "failed_tasks": [
+    "X",
+    "Y"
+   ],
+   "id": "fx-parent",
+   "score": 0.5,
+   "solved_tasks": [
+    "C1",
+    "C2"
+   ]
+  },
+  "parent_eval": {
+   "score": 0.5,
+   "task_rewards": {
+    "C1": 1.0,
+    "C2": 1.0,
+    "X": 0.0,
+    "Y": 0.0
+   }
+  },
+  "pipeline_id": "fx-pid",
+  "pipeline_kind": "evolve",
+  "subset_tasks": [
+   "X",
+   "Y",
+   "C1",
+   "C2"
+  ]
+ },
+ "seam": "finalize"
+}

@@ -1,0 +1,36 @@
+{
+ "expected": {
+  "len": 724,
+  "sha256": "2f45c92146d68fb5447949c71368d9ce3395a97c2e4e87cd7d65b080771be5e1"
+ },
+ "id": "prompt_implement_evolve",
+ "inputs": {
+  "builder": "implement",
+  "claimed_tasks": [
+   "t-a",
+   "t-b"
+  ],
+  "input_logs": "/fx/job-missing",
+  "iteration": 1,
+  "max_loop_iters": 3,
+  "parent": {
+   "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "failed_tasks": [
+    "t-a",
+    "t-b"
+   ],
+   "id": "fx-parent",
+   "score": 0.5,
+   "solved_tasks": [
+    "t-c",
+    "t-d",
+    "t-e",
+    "t-f",
+    "t-g",
+    "t-h"
+   ]
+  },
+  "plan_text": "## Plan\n\n1. fx step\n"
+ },
+ "seam": "prompt"
+}

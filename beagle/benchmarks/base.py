@@ -73,6 +73,9 @@ class GradeReport:
     score: float = 0.0
     eval_dir: Path | None = None
     per_task: dict[str, Any] = field(default_factory=dict)
+    #: Tasks the grader could not measure (no score: infra, never a zero). None = the grader does
+    #: not report it; a number lands in run.json's per-benchmark summary.
+    num_unmeasured: int | None = None
 
 
 class TaskSource(ABC):
@@ -291,6 +294,212 @@ class Grader(ABC):
         raise NotImplementedError
 
 
+@dataclass(frozen=True)
+class LintViolation:
+    """One edit-lint finding on a proposer diff. Same fields as DarwinX's Layer-2 scan result
+    (``evolve.generalization.Violation``)."""
+
+    kind: str
+    pattern: str
+    file: str | None = None
+    line: str = ""
+
+
+def _trial_task(task_name: str, trial_name: str) -> str:
+    """Task id of a harbor trial: ``<owner>/<task>`` -> ``<task>``, else ``<task>__<rand>`` -> ``<task>``
+    (the rule DarwinX's beagle bridge applies when it reads the same files)."""
+    if task_name:
+        return task_name.rsplit("/", 1)[-1]
+    return trial_name.rsplit("__", 1)[0] if "__" in trial_name else trial_name
+
+
+def _sample_from_result_json(path: Path) -> tuple[str, float] | None:
+    """``(task, reward)`` of one per-trial ``result.json``, or None when it holds no graded reward.
+
+    Two shapes: a harbor trial (``task_name`` / ``trial_name`` / ``verifier_result.rewards.reward``;
+    a trial with ``exception_info`` or without a rewards block never reached grading), and beagle's
+    own TaskResult record (``task_id`` / ``reward``).
+    """
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict):
+        return None
+    if "trial_name" in d or "verifier_result" in d:
+        task = _trial_task(str(d.get("task_name") or ""), str(d.get("trial_name") or ""))
+        rewards = (d.get("verifier_result") or {}).get("rewards")
+        if not task or d.get("exception_info") or not isinstance(rewards, dict):
+            return None
+        reward = rewards.get("reward")
+    else:
+        r = read_result_json(path)
+        if r is None:
+            return None
+        task, reward = r.task_id, r.reward
+    try:
+        return (task, float(reward)) if task and reward is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+class EvolveHooks:
+    """Benchmark-specific seams the evolution loop may call. Every default is a no-op or identity.
+
+    A benchmark that needs one overrides it in a subclass and returns that subclass from
+    :meth:`Benchmark.evolve_hooks`. With the defaults, DarwinX behaves as if the hook did not exist.
+    """
+
+    def edit_lint(self, diff_text: str, claimed_instructions: dict[str, str], *,
+                  warn_only: bool = False) -> list[LintViolation]:
+        """Benchmark-side lint of a proposer diff (OSWorld-V2 plugin: ``edit_lint.lint_diff`` and
+        ``lint_skill_copy``). Every violation returned rejects the iteration at Layer 2.
+
+        ``claimed_instructions`` maps each claimed task to its instruction text; a blank value
+        means DarwinX does not know it and the plugin may look it up. ``warn_only=True`` asks
+        instead for findings that are reported but never reject (OSWorld-V2 plugin:
+        ``warn_skill_anchors``)."""
+        return []
+
+    def lint_rules_text(self, parent_tree: str | Path) -> str:
+        """The rules :meth:`edit_lint` enforces, as proposer prompt text (OSWorld-V2 plugin:
+        ``edit_lint.lint_rules_block``). A rule that rejects proposer output must be stated here
+        too: DarwinX shows this text in the analyze and implement prompts."""
+        return ""
+
+    def related_apps(self, task_id: str) -> list[str]:
+        """Apps or skill areas a task touches (OSWorld-V2 plugin: ``edit_lint.related_apps``).
+        DarwinX treats each name as a skill directory under the evolvee's skill root: the
+        prompt lists them and an implement stage that leaves a claimed task with none of them
+        holding a ``SKILL.md`` is sent back once."""
+        return []
+
+    def classify_infra(self, sample_dir: str | Path) -> str | None:
+        """The void-grade infra kind of a sample (an infra failure that makes the sample not
+        count), or None. Never a display-only signal: those go on the ``signals`` of the
+        ``sample_scores(samples=True)`` rows. OSWorld-V2 plugin: ``zero_table.infra_pattern``."""
+        return None
+
+    def sample_scores(self, job_dir: str | Path, *, samples: bool = False) -> dict[str, list]:
+        """Per-task sample rewards of one eval job (OSWorld-V2 plugin: ``result.txt`` per episode).
+
+        Generic default: every per-trial ``result.json`` under ``job_dir``, grouped by task in path
+        order. Reads harbor's trial shape (what harbor/pier jobs write, e.g. Terminal-Bench and
+        SWE-bench Verified runs) and beagle's TaskResult shape (:func:`write_result_json`, written
+        by per-task harnesses such as swe_bench_verified). A trial that never reached grading is
+        skipped.
+
+        ``samples=True`` returns one dict per sample instead of its reward: ``sample`` (the
+        sample's name), ``score``, ``trace`` (its trajectory file), ``void`` (why the sample does
+        not count, e.g. an infra failure, else None) and ``crash`` (the agent crashed: a measured
+        failure, not a void one). A row may also carry ``signals``: display-only observations
+        about the sample (shown next to its score, never a verdict). The default reads the same
+        trials, with the trial dir's ``agent/trajectory.json`` as the trace and nothing void.
+        """
+        out: dict[str, list] = {}
+        for path in sorted(Path(job_dir).rglob("result.json")):
+            got = _sample_from_result_json(path)
+            if got is None:
+                continue
+            if samples:
+                out.setdefault(got[0], []).append({
+                    "sample": path.parent.name, "score": got[1],
+                    "trace": str(path.parent / "agent" / "trajectory.json"),
+                    "void": None, "crash": False})
+            else:
+                out.setdefault(got[0], []).append(got[1])
+        return out
+
+    def tasks_report(self, **ctx: Any) -> dict:
+        """Per-task facts for the proposer's report (OSWorld-V2 plugin: ``tasks_report.build``).
+
+        DarwinX writes a non-empty result to ``<run dir>/TASKS.json`` (``lineage_history`` runs
+        only). ``ctx``: ``claimed``, ``canaries``, ``heldout``, ``teachers``, ``extra_tasks``,
+        ``parent_scores_of`` (task -> the parent's sample rewards), ``results_root``,
+        ``root_commit``, ``repo``."""
+        return {}
+
+    def proposer_traces(self, block: str, **ctx: Any) -> str:
+        """Extra trace text for one prompt block: ``teacher``, ``failing``, ``self_contrast``,
+        ``repair`` or ``trace_stats`` (OSWorld-V2 plugin: ``edit_lint.render_skill_teacher_block``,
+        ``assemble_failing_traces``, ``assemble_self_contrast``, ``render_trace_stats``).
+
+        DarwinX picks the samples; the plugin renders them. ``ctx`` always holds
+        ``instructions`` (task -> instruction text, may be empty) and ``record``, a dict the plugin
+        may fill with what it included: ``pieces`` (one dict per trace: ``task``, ``sample``,
+        ``traj``, ``included``, and for self-contrast ``source``), ``tasks`` and ``files``
+        (teacher task ids and ``(task, trace path)``). Per block:
+
+        * ``teacher``: ``claimed``, ``rows`` (the ``teacher_corpus`` index rows), ``corpus`` (its
+          path), ``self_only``, ``exclude`` (tasks never shown).
+        * ``failing``: ``rows`` (``(task, sample, score, trace)`` of failing claimed samples) and
+          ``task_order``.
+        * ``self_contrast``: ``pairs`` (``(passing, failing)`` sample tuples; an earlier child's
+          sample carries its node id, a partial one also the parent mean).
+        * ``repair``: ``tasks``, ``child_rows`` and ``base_rows`` (task -> sample tuples).
+        * ``trace_stats``: ``failing_text``, ``failing_pieces``, ``teacher_tasks``,
+          ``contrast_text``, ``contrast_pieces``, ``contrast_no_pair``, ``prompt_bytes``,
+          ``usage``. Its text is written to ``iter_<i>_trace_stats.txt``.
+        """
+        return ""
+
+    def env_gate(self, repo_root: str | Path, patch_dir: str | Path) -> str | None:
+        """Why an env-lane patch is refused, or None (OSWorld-V2 plugin: ``env_apply.apply_env_patches``)."""
+        return None
+
+    def lane_scope(self, lane: str) -> dict | None:
+        """Where a DarwinX lane node may edit, or None (the benchmark has no such lane).
+
+        ``lane`` is ``"env"`` or ``"code"`` (nodes drawn by ``env_rate`` / ``skill_rate``). Keys:
+        ``allow``, the path prefixes the node may change (a diff outside them is a Layer-2
+        violation); ``deny``, prefixes inside ``allow`` it may not change; for ``"env"`` also
+        ``tree``, the directory copied from the parent commit that the env patches (in the first
+        ``allow`` directory) are applied to with :meth:`env_gate` and the env repro tests
+        (``<allow>/test_*.py``) run against, and optionally ``python``, the interpreter that runs
+        those tests (absent: DarwinX's own, ``sys.executable``). None: no scope check; for
+        ``"env"``, DarwinX refuses ``env_rate`` > 0 at start (and an env node's gate would be an
+        error: no repro without a tree)."""
+        return None
+
+    def claimed_instructions(self, task_ids: list[str]) -> dict[str, str]:
+        """task -> instruction text, for DarwinX's ``proposer_sandbox`` (e.g. read from the
+        benchmark's task file, never from a trajectory).
+
+        Asked for the claimed and canary tasks before analyze and for each stage's claimed and
+        teacher tasks; each text is written to the stage's ``context/instructions/<task>.txt``.
+        Overridden, a task left blank stops the iteration (``missing_instruction``). The
+        default ({}) means the benchmark offers no instruction source: no file, no check."""
+        return {}
+
+    def base_task_id(self, task_id: str) -> str:
+        """The task a sample or variant id belongs to (OSWorld-V2 plugin: ``seen.base_task``)."""
+        return task_id
+
+    def run_identity(self, *, job_dir: str | Path | None = None,
+                     config: dict | None = None) -> dict[str, str]:
+        """What a stored eval job ran, for DarwinX ``baseline_from`` (OSWorld-V2 plugin:
+        ``baseline_from.job_commit`` / ``protocol_line``).
+
+        Given ``job_dir``: ``commit``, the evolvee commit the job ran (OSWorld-V2 plugin: the
+        ``HEAD=`` of ``native/evolvee_checkout.txt``). Given ``config`` (a run config dict: a job's
+        ``run.beagle.json`` ``config``, or the campaign's RunConfig dumped): ``protocol``, the line
+        a stored job must share with the campaign byte for byte. A key left out gets DarwinX's
+        generic answer: the commit from the job config's ``agent.source.ref``; the protocol from
+        the model, the agent and every scalar benchmark option."""
+        return {}
+
+    def after_eval(self, job_dir: str | Path, **ctx: Any) -> None:
+        """Called by DarwinX after an eval job it owns (OSWorld-V2 plugin: drop intermediate
+        step screenshots, log the skills canary tasks injected). Return value ignored; a hook
+        that raises is logged and never stops the run.
+
+        ``ctx["stage"]``: ``"mini_eval"`` right after an iteration's mini-eval (also
+        ``canary_tasks``), or ``"adjudicated"`` once the job's verdict can no longer read it
+        (after the baseline; for the parent's job and every iteration's mini-eval job when an
+        iteration is rejected at Layer 2 and when the pipeline is marked done)."""
+        return None
+
+
 class Benchmark(ABC):
     """The per-benchmark integration object registered in the benchmark factory.
 
@@ -350,6 +559,14 @@ class Benchmark(ABC):
         SWE-bench's ``hints_text`` is the one instance in the tree; every other benchmark leaves
         this ``None``. Same contract as :meth:`additional_info_pre` — data only, never framing."""
         return None
+
+    def evolve_hooks(self, block: dict | None = None) -> EvolveHooks:
+        """The seams DarwinX may call for this benchmark. Default: :class:`EvolveHooks` (all no-op).
+
+        ``block``: the campaign's ``benchmark`` block as DarwinX wrote it (``name``, ``options``,
+        ``repo_url``, ``agent_ref``, ...), so the hooks can read the benchmark options; None
+        outside a DarwinX campaign."""
+        return EvolveHooks()
 
     def load_tasks(self, spec: BenchmarkSpec) -> Iterator[tuple[Task, TaskContext]]:
         """Stream normalized tasks (from :meth:`source`), assembling each one's agent-facing
@@ -456,6 +673,8 @@ __all__ = [
     "BenchmarkHarness",
     "Grader",
     "Benchmark",
+    "EvolveHooks",
+    "LintViolation",
     "write_rollout_artifacts",
     "write_result_json",
     "read_result_json",

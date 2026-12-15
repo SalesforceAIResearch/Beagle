@@ -1,0 +1,27 @@
+# Analyze regressions and preserve improvements
+
+You are in read-only plan mode for a regression resolver in `/fx/wt/monet_code/`.
+
+Context:
+- Campaign dir: `/fx/campaign`
+- Pipeline: `fx-pid`
+- Iteration: `1` of `3`
+- Target node: `fx-parent`
+- Target score: `0.6`
+- Parent/target commit: `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb`
+- Resolver branch: `fx-branch`
+- Regressed tasks to fix: `r-a, r-b`
+- Improvements to preserve: ``
+- Parent-solved tasks to protect: `r-c, r-d, r-e`
+- Eval/job directory to start from: `None`
+
+
+Review the trajectories and logs for the regressed tasks, identify the general
+`monet_code` failure mode, and propose a plan that fixes as many regressions as
+possible without breaking parent-solved behavior. The plan must edit only
+`monet_code/`, must not overfit to task names or verifier strings, and should
+generalize across similar failure modes without relying on task-specific details.
+
+Use plan mode to write a clear implementation plan in whatever structure is
+most natural. Include enough detail for the next implementation step to apply
+the fix safely, including how the change protects parent-solved behavior.

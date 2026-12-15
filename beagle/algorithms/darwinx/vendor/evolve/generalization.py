@@ -41,12 +41,34 @@ _NARROWING_REGEX = [
 ]
 
 
+def _task_id_token(added: str, task: str) -> bool:
+    """True when ``task`` appears and is not inside a longer number.
+
+    ``080`` matches ``080``, ``task_080``, ``"080"``, and ``_080``.
+    The ``080`` inside ``1080`` does not match.
+    """
+    if not task:
+        return False
+    start = 0
+    while True:
+        at = added.find(task, start)
+        if at < 0:
+            return False
+        before = added[at - 1] if at else ""
+        after_at = at + len(task)
+        after = added[after_at] if after_at < len(added) else ""
+        if not before.isdigit() and not after.isdigit():
+            return True
+        start = at + 1
+
+
 def scan_diff(
     diff_text: str,
     *,
     claimed_tasks: list[str],
     test_outputs: list[str] | None = None,
     min_copied_len: int = 32,
+    task_id_match: str = "substring",
 ) -> list[Violation]:
     """Scan a unified-diff string for overfitting signals.
 
@@ -61,6 +83,10 @@ def scan_diff(
             that appears verbatim in both the test output AND an added line
             is a violation (suggests the agent copied the expected output).
         min_copied_len: shortest copied substring to flag (default 32).
+        task_id_match: ``"substring"`` (the default) flags a claimed task
+            name anywhere in an added line. ``"token"`` flags it only as
+            its own token: ``080``, ``task_080``, ``"080"`` and ``_080``
+            match, the ``080`` inside ``1080`` does not.
 
     Returns a list of Violation. Empty list = clean.
     """
@@ -97,15 +123,21 @@ def scan_diff(
         # Strip the leading '+' to get the actual added content.
         added = raw[1:]
 
-        # 1) Claimed task name as substring of added line.
-        for task in claimed_tasks:
-            if task and task in added:
-                violations.append(Violation(
-                    kind="task_name",
-                    pattern=task,
-                    file=current_file,
-                    line=_truncate(added),
-                ))
+        # 1) Claimed task name as substring of added line (as its own token
+        #    with task_id_match="token").
+        if task_id_match == "token":
+            violations += [Violation(kind="task_name", pattern=task, file=current_file,
+                                     line=_truncate(added))
+                           for task in claimed_tasks if _task_id_token(added, task)]
+        else:
+            for task in claimed_tasks:
+                if task and task in added:
+                    violations.append(Violation(
+                        kind="task_name",
+                        pattern=task,
+                        file=current_file,
+                        line=_truncate(added),
+                    ))
 
         # 2) Trial suffix as substring (catches '__abc123' tokens).
         for suffix in trial_suffixes:

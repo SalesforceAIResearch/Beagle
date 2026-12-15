@@ -191,6 +191,33 @@ def contrastive_block(task: str, teacher_traj_path: Path) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# teacher corpus index (PipelineConfig.teacher_corpus, R26/R47)               #
+# --------------------------------------------------------------------------- #
+# Read only by the pipeline's teacher block, which runs only when teacher_corpus is set.
+# maybe_teacher_block below does not read it: its env-gated path is unchanged.
+def load_corpus(path: str | Path | None) -> list[tuple[str, str, float, Path, str, str]]:
+    """Rows of a teacher index TSV: ``(task, harness, score, trace path, memory_hit,
+    memory_provenance)``. A header line (``task\\t...``) and blank lines are skipped; a missing
+    file gives no rows."""
+    if not path:
+        return []
+    candidate = Path(path).expanduser()
+    if not candidate.is_file():
+        log.warning("teacher corpus index missing: %s", candidate)
+        return []
+    rows: list[tuple[str, str, float, Path, str, str]] = []
+    for line in candidate.read_text().splitlines():
+        if not line.strip() or line.startswith("task\t"):
+            continue
+        parts = line.split("\t")
+        task, harness, score, trace = parts[:4]
+        memory_hit = parts[4].strip() if len(parts) > 4 else ""
+        provenance = parts[5].strip() if len(parts) > 5 else ""
+        rows.append((task.strip(), harness.strip(), float(score), Path(trace), memory_hit, provenance))
+    return rows
+
+
+# --------------------------------------------------------------------------- #
 # public entry (the integration hook)                                        #
 # --------------------------------------------------------------------------- #
 def maybe_teacher_block(task: str, trials: Any = None, eval_dir: Any = None) -> str:

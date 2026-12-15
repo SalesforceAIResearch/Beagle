@@ -1,0 +1,27 @@
+{
+ "expected": {
+  "improved": [
+   "b"
+  ],
+  "regressed": [
+   "a"
+  ]
+ },
+ "id": "task_deltas_mixed_partial_cover",
+ "inputs": {
+  "child_solved": [
+   "b"
+  ],
+  "child_unsolved": [
+   "a"
+  ],
+  "parent_solved": [
+   "a",
+   "d"
+  ],
+  "parent_unsolved": [
+   "b"
+  ]
+ },
+ "seam": "task_deltas"
+}

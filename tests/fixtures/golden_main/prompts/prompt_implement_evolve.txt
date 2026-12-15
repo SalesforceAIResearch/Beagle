@@ -1,0 +1,18 @@
+# Implement the plan
+
+Implement the plan at `/fx/prompts/iter_1_plan.md` in `/fx/wt/monet_code/`.
+
+Context: pipeline `fx-pid`, iteration `1 / 3`,
+branch `fx-branch`, parent commit `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`.
+
+
+
+Only edit `/fx/wt/monet_code/`; do not edit the eval harness, scripts, configs,
+task files, or benchmark verifier behavior. Keep the change general: do not add task
+name literals, trial ids, `/app/<task>` gates, expected-output strings, or verifier
+text copied from the logs.
+
+Run focused offline checks that match the plan. Do not commit, do not push, and do
+not spend time on broad provider/API integration suites in this phase.
+
+When done, reply with a short summary of what changed and where.

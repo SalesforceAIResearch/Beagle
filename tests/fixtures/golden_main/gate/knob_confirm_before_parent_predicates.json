@@ -1,0 +1,19 @@
+{
+ "expected": {
+  "confirm_before_parent": true,
+  "confirm_k_samples": 3,
+  "env": {
+   "DARWINX_GATE_CONFIRM_BEFORE_PARENT": "1"
+  },
+  "fractional_gate_on": false,
+  "guard_count": 3,
+  "regression_margin": 0.2
+ },
+ "id": "knob_confirm_before_parent_predicates",
+ "inputs": {
+  "config": {
+   "confirm_before_parent": true
+  }
+ },
+ "seam": "env_predicates"
+}

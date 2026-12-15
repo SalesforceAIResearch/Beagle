@@ -247,7 +247,7 @@ def _monet_install_cmd(container_path: str) -> str:
 # the cluster environment plugin's job, not the seam's.
 _RUNTIME_ENV = "DARWINX_EVOLVE_EVAL_RUNTIME"
 # Mirrors runner.run.RUNTIMES — keep in sync if a new backend lands there.
-_VALID_RUNTIME_KINDS = ("local", "xrlenv-cluster")
+_VALID_RUNTIME_KINDS = ("local", "xrlenv-cluster", "benchmark-managed")
 
 
 def _resolve_runtime_kwargs(runtime_block: Any) -> dict[str, Any]:
@@ -752,6 +752,8 @@ def _build_runtime_block(cb_cfg: CodingBenchEvalConfig) -> dict[str, Any]:
     """
     if cb_cfg.runtime_kind == "local":
         return {"kind": "local"}
+    if cb_cfg.runtime_kind == "benchmark-managed":
+        return {"kind": "benchmark-managed"}
     if cb_cfg.runtime_kind == "xrlenv-cluster":
         block: dict[str, Any] = {"kind": "xrlenv-cluster"}
         if cb_cfg.xrlenv_grpc_host is not None:
@@ -1697,12 +1699,17 @@ def _run(
             file=sys.stderr,
         )
 
-    # Provider unification: relay the host-loopback Express proxy onto a
-    # docker-reachable address and rewrite the URL the runner forwards into
-    # trial containers. Started once, reused across all best-of-N passes.
-    relay = _prepare_express_proxy_relay(
-        env, url_env=cb_cfg.express_proxy_url_env,
-    )
+    # benchmark-managed: the benchmark's runner starts its own environments on the host, which
+    # already reaches the proxy on loopback, so there is no docker bridge to relay onto.
+    if cb_cfg.runtime_kind == "benchmark-managed":
+        relay = None
+    else:
+        # Provider unification: relay the host-loopback Express proxy onto a
+        # docker-reachable address and rewrite the URL the runner forwards into
+        # trial containers. Started once, reused across all best-of-N passes.
+        relay = _prepare_express_proxy_relay(
+            env, url_env=cb_cfg.express_proxy_url_env,
+        )
 
     # Per-task best row across attempts (best-of-N), in first-seen order.
     merged_rows: dict[str, dict[str, Any]] = {}

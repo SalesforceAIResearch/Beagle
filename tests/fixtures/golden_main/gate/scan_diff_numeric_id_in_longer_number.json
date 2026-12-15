@@ -1,0 +1,15 @@
+{
+ "expected": {
+  "violations": [
+   "Violation(kind='task_name', pattern='080', file='src/agent.py', line='TIMEOUT_MS = 1080')"
+  ]
+ },
+ "id": "scan_diff_numeric_id_in_longer_number",
+ "inputs": {
+  "claimed_tasks": [
+   "080"
+  ],
+  "diff_text": "diff --git a/src/agent.py b/src/agent.py\n+++ b/src/agent.py\n+TIMEOUT_MS = 1080\n"
+ },
+ "seam": "scan_diff"
+}

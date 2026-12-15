@@ -6,7 +6,8 @@ so it *cannot be evolved* — it is an ``Editor`` only. The evolution algorithm 
 against the target agent's source worktree. Edits are left in the worktree (git state); a
 separate step snapshots the diff. Model routing is via Cursor's own account backend (its auth
 token is a credential from the environment) — no gateway. Config knobs (``model``, ``bin``,
-``timeout``, ``max_attempts``, ``backoff_base_s``, ``extra_args``) come from ``agent.config``.
+``timeout``, ``max_attempts``, ``backoff_base_s``, ``extra_args``, ``keep_attempt_logs``) come
+from ``agent.config``.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from beagle.agents.core.base import Agent, Editor, EditResult
 #: number is the editor's own knob (``agent.config.timeout``, or ``timeout_s=`` at the call site).
 #: Rollout budgets are resolved separately — see ``resolve_agent_timeout``.
 _EDIT_TIMEOUT_S = 1800
-from beagle.agents.core.edit_driver import run_cli
+from beagle.agents.core.edit_driver import keep_attempt_log, run_cli
 from beagle.agents.core.registry import register
 from beagle.types import Transparency
 
@@ -206,6 +207,10 @@ class CursorAgent(Agent, Editor):
 
         result: EditResult | None = None
         for attempt in range(1, max_attempts + 1):
+            if attempt > 1 and cfg.get("keep_attempt_logs"):
+                # Keep the failed attempt's log (<stem>.attempt<n><suffix>) before the retry
+                # overwrites it. Off by default: the retry then overwrites, as before.
+                keep_attempt_log(log_path)
             outcome = run_cli(argv, prompt=instruction, cwd=workspace, timeout_s=timeout,
                               log_path=log_path)
             st = _parse_stream(outcome.stdout)

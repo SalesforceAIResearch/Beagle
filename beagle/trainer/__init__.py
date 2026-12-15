@@ -203,6 +203,10 @@ class Trainer:
             tasks = b.task_ids if b.task_ids is not None else "(full set)"
             out += [f"benchmark : {b.name}  tasks={tasks}  num_samples={b.num_samples}",
                     f"runtime   : {cfg.runtime.kind}  parallelism={cfg.parallelism}"]
+            if dict(self.algorithm.hparams).get("gate_basis") == "task_mean":
+                hooks = _evolve_hooks_label(b)       # task_mean needs the benchmark's hooks
+                if hooks:
+                    out.append(f"hooks     : {hooks}")
         else:
             out.append("benchmark : none resolved — the data names no benchmark, so candidates "
                        "can't be scored (set evolvee.model + a benchmark dataset).")
@@ -211,6 +215,26 @@ class Trainer:
                 "─" * 46, "next: re-run with fit() to launch (this spends).", ""]
         print("\n".join(out))
         return cfg
+
+
+
+
+def _evolve_hooks_label(bench) -> str:
+    """The class name of the benchmark's EvolveHooks, built from the benchmark's own block as
+    DarwinX resolves it; "" for the default hooks (nothing to show) or when it cannot be built
+    (the evolve run then warns, or refuses under gate_basis: task_mean)."""
+    try:
+        import inspect
+
+        from beagle.benchmarks import get
+        from beagle.benchmarks.base import EvolveHooks
+        benchmark = get(bench.name)
+        block = {"name": bench.name, "options": dict(bench.options or {})}
+        takes = bool(inspect.signature(benchmark.evolve_hooks).parameters)
+        hooks = benchmark.evolve_hooks(block) if takes else benchmark.evolve_hooks()
+        return "" if type(hooks) is EvolveHooks else type(hooks).__name__
+    except Exception as exc:  # noqa: BLE001 — a dry run reports, never raises
+        return f"unresolved ({type(exc).__name__}: {exc})"
 
 
 __all__ = ["Trainer"]

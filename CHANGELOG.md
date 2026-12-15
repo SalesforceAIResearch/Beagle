@@ -4,7 +4,64 @@
 
 ## [Unreleased]
 
-_Nothing yet._
+The OSWorld-V2 integration, one PR in five commit groups. Under default settings a run is unchanged
+except for the items listed in
+[docs/osworld-v2-integration.md](docs/osworld-v2-integration.md#3-every-change-a-default-run-can-see).
+
+### Added
+
+- **Integration docs and the PR description (group 5).** [docs/osworld-v2-integration.md](docs/osworld-v2-integration.md)
+  covers what the PR adds, how the golden fixtures prove the default path is unchanged (what
+  they cover, the stub tables, how to regenerate them), the full list of changes a default run
+  can see, and what was validated only on OSWorld-V2. The golden harness docstrings no longer
+  refer to planning notes that are not in the repository.
+- **OSWorld-V2 benchmark plugin (group 4).** `beagle/benchmarks/osworld_v2/` runs OSWorld-V2
+  through its native runner, with `OSWorldEvolveHooks` implementing every `EvolveHooks` method.
+  Three evolvee adapters (opengcua, vanilla, agent-s3) report token usage in the four
+  `Usage` buckets and write an ATIF `agent/trajectory.json`, best effort. The grader reports
+  `num_unmeasured`. Also new: `scripts/osworld_v2/launch_evolve.sh` (preflight for guest count,
+  disk and the commit pin), three templates under `examples/osworld_v2/`, and
+  [docs/benchmarks/osworld_v2.md](docs/benchmarks/osworld_v2.md). In core the plugin adds only
+  `EvolveHooks.after_eval` and `Benchmark.evolve_hooks(block)`. Nothing changes for other
+  benchmarks.
+- **Proposer sandbox, behind `proposer_sandbox` (group 3).** Each proposer stage runs in its own
+  mount namespace, and its reads are audited. A read of grader material ends the iteration, and
+  the prompt states the rules. It supports skill nodes only: lane trees are not copied back, so
+  configs that combine it with `env_rate > 0` or `skill_rate < 1` are refused. Off by default.
+- **OSWorld-V2 integration fields (group 2).** These are new `DarwinXConfig` / `PipelineConfig`
+  fields: the per-task mean gate (`gate_basis: task_mean` and its companions), lineage
+  bookkeeping and history, near-miss repair, proposer evidence through the benchmark hooks,
+  active-task claims, step-error tolerance, the baseline infra abort, gate recompute,
+  `baseline_from`, the skill/code/env lanes, and whole-token task-id matching. Each one is off
+  at its default, and the default reproduces the earlier behaviour. They are listed in
+  [docs/darwinx-configuration.md](docs/darwinx-configuration.md#osworld-v2-integration-fields).
+- **Golden replay, `EvolveHooks` and the `benchmark-managed` runtime (group 1).** Fixtures of
+  origin/main's gate verdicts and proposer prompts (58 cases) are replayed on every test run. A
+  later change to the default path fails a named case, and so does a change to a case's
+  `pipeline.py` call sequence or a new line executed under defaults outside the allowlist of
+  flag checks ([docs/path_equivalence.md](docs/path_equivalence.md)).
+  `Benchmark.evolve_hooks()` is the single
+  seam through which DarwinX reaches benchmark-specific logic. Runtime kind `benchmark-managed`
+  is for benchmarks whose runner manages its own environments.
+
+### Changed
+
+- **The Claude Code proposer editor replaces the stub (group 3).** This affects only
+  `META_AGENT=claude_code`:
+  - the prompt goes on stdin;
+  - the child runs in its own process group, and its stderr goes into the stage log;
+  - `CursorResult.usage` is filled;
+  - `CLAUDE_META_BASE_URL` is no longer read (use `claude_code.base_url` or `ANTHROPIC_BASE_URL`);
+  - the `/health` probe is skipped when no base URL is known.
+
+  The vendor backend `vendor/evolve/claude_code_agent.py` is removed. The `cursor` default is
+  unchanged.
+
+### Fixed
+
+- **A failed pipeline no longer leaves its iteration outcome as `running` (group 2).**
+  `_mark_failed` now closes the open `running` row in `iteration_outcomes`, with outcome
+  `failed`.
 
 ## [v0.0.2] — 2026-09-17
 

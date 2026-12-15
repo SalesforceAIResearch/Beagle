@@ -1,0 +1,60 @@
+# OSWorld-V2 evaluation of one evolvee commit (template): a held-out check of a kept node, or a
+# root baseline. Same data options as an evolve run; no evolver and no algorithm block.
+# Replace every <...> and /path/to/... before launching:
+#
+#   scripts/osworld_v2/launch_evolve.sh examples/osworld_v2/evaluate.yaml --evaluate --dry-run
+run:
+  dir: results
+  name: osworld-v2-evaluate
+  runtime: benchmark-managed
+  parallelism: 8
+  timestamp: false
+
+agent:
+  harness:
+    name: opengcua              # any registered overlay: opengcua, vanilla, agent-s3
+    source:
+      repo: https://github.com/<your-org>/opengcua-evolvee.git   # your experiment copy
+      ref: <40-char commit to evaluate>
+      entrypoint: harness/agent.py
+  model:
+    name: <evolvee model id>
+  provider: {type: direct, name: anthropic}
+  effort: max
+  max_turns: 200
+
+data:
+  - benchmark: osworld-v2
+    tasks: ["<held-out task id>", "<held-out task id>"]
+    num_samples: 5
+    options:
+      tree: /path/to/osworld-v2-tree                     # your OSWorld-V2 checkout (never edited)
+      tasks_file: /path/to/osworld-v2-tree/evaluation_examples/test_v2.json
+      python: /path/to/osworld-v2-tree/.venv/bin/python   # the tree's own interpreter (runs the runner)
+      cache_dir: /path/to/osworld-v2-tree/cache
+      agent: harness.agent:HarnessAgent
+      watcher: beagle/benchmarks/osworld_v2/osw_watch.py
+      num_envs: 8
+      vm_cap: 16                                    # guests you may run at once (one is kept aside)
+      memory_enabled: "on"
+      memory_dir: evolvee/memory
+      thinking: "off"
+      model: <evolvee model id>
+      effort: max
+      no_thinking: "true"
+      headless: "true"
+      save_model_eval_raw_info: "true"
+      max_tokens: 16000
+      max_steps: 200
+      agentic_max_turns: 200
+      agentic_wallclock_budget_s: 7200
+      provider_name: aws
+      region: <aws region>
+      snapshot_name: <your own OSWorld-V2 guest image id>
+      volume_size: 60
+      observation_type: screenshot
+      action_space: claude_computer_use
+      eval_version: v2
+      client_password_env: OSWORLD_CLIENT_PASSWORD  # the variable holding the guest password (a credential)
+      watcher_dead_min: 30
+      watcher_cap_min: 135
